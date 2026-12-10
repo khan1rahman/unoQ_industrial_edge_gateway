@@ -15,6 +15,12 @@
 secrets/
 credentials/
 certificates/
+unoQ_docker/mosquitto/secrets/
+unoQ_docker/mosquitto/config/passwd*
+unoQ_docker/node_red/data/settings.js
+flows_cred*.json
+users.yml
+users.yaml
 
 # Unrelated modules and documentation
 architecture/

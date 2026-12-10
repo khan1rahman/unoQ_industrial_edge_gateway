@@ -3,14 +3,18 @@
 # Target platform : Arduino UNO Q (Debian 13 ARM64)
 # Deployment root : /home/arduino/unoq_edge_gateway
 #
+# Development-only Stage 1 stack:
+#   - Loopback-only host bindings (127.0.0.1)
+#   - InfluxDB 2.x initialized with generated credentials & token
+#   - Mosquitto, Node-RED, and Dozzle run without application-level auth
+#     during initial development (auth, ACLs, and TLS added in later security stage)
+#
 # Services:
 #   - mosquitto : Local MQTT broker for field devices and internal messaging
 #   - influxdb  : InfluxDB 2.x time-series storage for telemetry
 #   - node_red  : Local flow automation and prototyping UI
 #   - dozzle    : Lightweight read-only container log monitor
 #   - gateway   : Python edge gateway application placeholder
-#
-# FastAPI backend and web frontend will be added in a subsequent stage.
 
 x-logging: &default-logging
   driver: json-file
@@ -112,6 +116,7 @@ services:
     environment:
       DOZZLE_NO_ANALYTICS: "true"
       DOZZLE_ENABLE_ACTIONS: "false"
+      DOZZLE_ENABLE_SHELL: "false"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ../dozzle/data:/data

@@ -14,6 +14,11 @@ terminal/
 secrets/
 credentials/
 certificates/private/
+unoQ_docker/mosquitto/secrets/
+unoQ_docker/mosquitto/config/passwd
+unoQ_docker/mosquitto/config/passwd.*
+**/mosquitto/**/passwd*
+*.passwd
 
 # Python
 __pycache__/
@@ -60,7 +65,11 @@ influxd.bolt
 influxd.sqlite
 influx-configs
 mosquitto.db
+mosquitto.db.new
 flows_cred.json
+flows_cred*.json
+users.yml
+users.yaml
 
 # Persistent Docker bind-mount directories: ignore runtime contents, track .gitkeep
 !unoQ_docker/mosquitto/data/
@@ -81,10 +90,14 @@ unoQ_docker/influxdb/config/*
 !unoQ_docker/node_red/data/
 unoQ_docker/node_red/data/*
 !unoQ_docker/node_red/data/.gitkeep
+unoQ_docker/node_red/data/settings.js
+unoQ_docker/node_red/data/.config.*
 
 !unoQ_docker/dozzle/data/
 unoQ_docker/dozzle/data/*
 !unoQ_docker/dozzle/data/.gitkeep
+unoQ_docker/dozzle/data/users.yml
+unoQ_docker/dozzle/data/users.yaml
 
 !unoQ_gateway/data/
 unoQ_gateway/data/*
