@@ -1,26 +1,28 @@
 #!/usr/bin/env bash
-# UNO Q Industrial Edge Gateway - Idempotent Stage 1 Deployment Script (UNO Q LAN Profile)
+# UNO Q Industrial Edge Gateway - Idempotent Stage 1 Deployment Script (UNO Q LAN + Mosquitto TLS)
 # Target platform: Debian 13 ARM64 (/home/arduino/unoq_edge_gateway)
 #
-# Development-only LAN posture:
-#   - Binds all 5 Stage 1 services to the UNO Q LAN IP (192.168.68.129) on standard ports:
-#       Mosquitto : 192.168.68.129:1883 -> 1883
+# Deployment posture:
+#   - Mosquitto TLS (server-only auth, require_certificate false):
+#       192.168.68.129:8883 -> 8883 (LAN-accessible MQTTS for ESP32 devices)
+#       127.0.0.1:11883     -> 1883 (loopback-only plaintext for local diagnostics; internal Docker uses mosquitto:1883)
+#   - Other LAN-bound services (192.168.68.129):
 #       InfluxDB  : 192.168.68.129:8086 -> 8086
 #       Node-RED  : 192.168.68.129:1880 -> 1880
 #       Dozzle    : 192.168.68.129:8080 -> 8080
 #       Gateway   : 192.168.68.129:8090 -> 8090
 #   - InfluxDB 2.x uses locally generated admin credentials & token (never overwritten).
-#   - Mosquitto (allow_anonymous true), Node-RED, and Dozzle run without application-level
-#     authentication during initial development; auth, ACLs, and TLS are deferred to the
-#     later security stage.
+#   - Local Mosquitto CA (ca.crt) and server certificate (server.crt/server.key) are
+#     generated once on UNO Q inside unoQ_docker/mosquitto/unoq_mosquitto_certs (excluded from Git).
 #
 # Responsibilities:
-#   A. System, Docker, Python, filesystem, and repository validation
+#   A. System, Docker, Python, OpenSSL, filesystem, and repository validation
 #   B. Persistent bind-mount directory preparation via prepare_docker_dirs.py
-#   C. Idempotent UNO Q .env creation or safe migration to LAN profile (preserves InfluxDB creds)
-#   D. LAN IP assignment validation & host port conflict checks (all 5 ports)
-#   E. Staged pinned image pulls & gateway build with >= 700 MB root free-space guard
-#   F. Compose validation, startup, health wait, and internal + LAN endpoint verification
+#   C. Idempotent UNO Q .env creation or safe migration (preserves InfluxDB creds)
+#   D. LAN IP assignment validation & host port conflict checks
+#   E. Local CA & Mosquitto server TLS certificate generation/validation
+#   F. Staged pinned image pulls & gateway build with >= 700 MB root free-space guard
+#   G. Compose validation, startup, health wait, and TLS + LAN smoke verification
 
 set -euo pipefail
 umask 077
@@ -35,6 +37,9 @@ ENV_TEMPLATE_UNOQ="${COMPOSE_DIR}/.env.unoq.example"
 ENV_FILE="${COMPOSE_DIR}/.env"
 
 MOSQUITTO_CONF_FILE="${REPO_ROOT}/unoQ_docker/mosquitto/config/mosquitto.conf"
+MOSQUITTO_TLS_CONF_FILE="${REPO_ROOT}/unoQ_docker/mosquitto/config/tls01.conf"
+MOSQUITTO_CERTS_DIR="${REPO_ROOT}/unoQ_docker/mosquitto/unoq_mosquitto_certs"
+MOSQUITTO_CA_PRIVATE_DIR="${REPO_ROOT}/unoQ_docker/mosquitto/ca_private"
 INFLUX_BOLT_FILE="${REPO_ROOT}/unoQ_docker/influxdb/data/influxd.bolt"
 
 UNOQ_LAN_IP="192.168.68.129"
@@ -144,6 +149,7 @@ validate_system() {
   fi
   docker compose version >/dev/null 2>&1 || die "Docker Compose plugin is not available."
   command -v python3 >/dev/null 2>&1 || die "python3 is required but not installed."
+  command -v openssl >/dev/null 2>&1 || die "openssl is required to generate/verify Mosquitto TLS certificates."
 
   local docker_root
   docker_root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"
@@ -169,6 +175,7 @@ validate_system() {
     "$ENV_TEMPLATE_UNOQ"
     "${REPO_ROOT}/scripts/setup/prepare_docker_dirs.py"
     "$MOSQUITTO_CONF_FILE"
+    "$MOSQUITTO_TLS_CONF_FILE"
     "${REPO_ROOT}/unoQ_docker/gateway/Dockerfile"
     "${REPO_ROOT}/unoQ_gateway/app/core/main.py"
     "${REPO_ROOT}/unoQ_gateway/config/gateway.json"
@@ -187,13 +194,47 @@ validate_system() {
 prepare_directories() {
   log_info "Step B: Preparing repository-relative persistent directories..."
   run_privileged python3 "${REPO_ROOT}/scripts/setup/prepare_docker_dirs.py" --apply-chown
+  mkdir -p "$MOSQUITTO_CA_PRIVATE_DIR"
+  chmod 700 "$MOSQUITTO_CA_PRIVATE_DIR"
 }
 
 # ------------------------------------------------------------------------------
-# C. Create or Safely Migrate .env to UNO Q LAN Profile (Preserves InfluxDB Creds)
+# C0. Verify UNO Q LAN IP Assignment Before Modifying .env or Deploying
+# ------------------------------------------------------------------------------
+validate_lan_ip_assigned() {
+  log_info "Step C0: Verifying UNO Q LAN IP (${UNOQ_LAN_IP}) is assigned to this host..."
+  python3 - "$UNOQ_LAN_IP" <<'PY'
+import shutil
+import socket
+import subprocess
+import sys
+
+ip_addr = sys.argv[1]
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    sock.bind((ip_addr, 0))
+except OSError as exc:
+    print(
+        f"ERROR: Target UNO Q LAN IP '{ip_addr}' is NOT assigned to any local interface on this host ({exc}).",
+        file=sys.stderr,
+    )
+    if shutil.which("ip"):
+        addrs = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True)
+        if addrs.stdout.strip():
+            print("Assigned IPv4 addresses on this host:", file=sys.stderr)
+            print(addrs.stdout.strip(), file=sys.stderr)
+    sys.exit(1)
+finally:
+    sock.close()
+print(f"[INFO]  Confirmed LAN IP {ip_addr} is assigned to this host.")
+PY
+}
+
+# ------------------------------------------------------------------------------
+# C. Create or Safely Migrate .env to UNO Q LAN + TLS Profile (Preserves InfluxDB Creds)
 # ------------------------------------------------------------------------------
 ensure_env_file() {
-  log_info "Step C: Configuring or migrating Compose .env for UNO Q LAN profile (${UNOQ_LAN_IP})..."
+  log_info "Step C: Configuring or migrating Compose .env for UNO Q LAN + Mosquitto TLS (${UNOQ_LAN_IP})..."
 
   python3 - "$ENV_TEMPLATE_UNOQ" "$ENV_FILE" "$INFLUX_BOLT_FILE" "$UNOQ_LAN_IP" <<'PY'
 import os
@@ -246,9 +287,11 @@ required_influx_keys = [
     "INFLUXDB_INIT_ADMIN_TOKEN",
 ]
 
-lan_bindings = {
-    "MOSQUITTO_HOST_BIND": lan_ip,
-    "MOSQUITTO_HOST_PORT": "1883",
+target_bindings = {
+    "MOSQUITTO_HOST_BIND": "127.0.0.1",
+    "MOSQUITTO_HOST_PORT": "11883",
+    "MOSQUITTO_TLS_HOST_BIND": lan_ip,
+    "MOSQUITTO_TLS_HOST_PORT": "8883",
     "INFLUXDB_HOST_BIND": lan_ip,
     "INFLUXDB_HOST_PORT": "8086",
     "NODERED_HOST_BIND": lan_ip,
@@ -259,17 +302,19 @@ lan_bindings = {
     "GATEWAY_HOST_PORT": "8090",
 }
 
-legacy_loopback_defaults = {
-    "MOSQUITTO_HOST_BIND": "127.0.0.1",
-    "MOSQUITTO_HOST_PORT": "11883",
-    "INFLUXDB_HOST_BIND": "127.0.0.1",
-    "INFLUXDB_HOST_PORT": "18086",
-    "NODERED_HOST_BIND": "127.0.0.1",
-    "NODERED_HOST_PORT": "11880",
-    "DOZZLE_HOST_BIND": "127.0.0.1",
-    "DOZZLE_HOST_PORT": "18080",
-    "GATEWAY_HOST_BIND": "127.0.0.1",
-    "GATEWAY_HOST_PORT": "18090",
+migratable_prior_values = {
+    "MOSQUITTO_HOST_BIND": {lan_ip},
+    "MOSQUITTO_HOST_PORT": {"1883"},
+    "MOSQUITTO_TLS_HOST_BIND": {"127.0.0.1"},
+    "MOSQUITTO_TLS_HOST_PORT": {"18883"},
+    "INFLUXDB_HOST_BIND": {"127.0.0.1"},
+    "INFLUXDB_HOST_PORT": {"18086"},
+    "NODERED_HOST_BIND": {"127.0.0.1"},
+    "NODERED_HOST_PORT": {"11880"},
+    "DOZZLE_HOST_BIND": {"127.0.0.1"},
+    "DOZZLE_HOST_PORT": {"18080"},
+    "GATEWAY_HOST_BIND": {"127.0.0.1"},
+    "GATEWAY_HOST_PORT": {"18090"},
 }
 
 if env_file.exists():
@@ -288,9 +333,9 @@ if env_file.exists():
 
     migrated = False
     updates: dict[str, str] = {}
-    for k, target_val in lan_bindings.items():
+    for k, target_val in target_bindings.items():
         cur_val = cfg.get(k, "")
-        if not cur_val or cur_val == legacy_loopback_defaults.get(k):
+        if not cur_val or cur_val in migratable_prior_values.get(k, set()):
             if cur_val != target_val:
                 updates[k] = target_val
                 migrated = True
@@ -309,15 +354,15 @@ if env_file.exists():
                     continue
             new_lines.append(line)
 
-        missing_new_keys = [k for k in lan_bindings if k not in seen_keys]
+        missing_new_keys = [k for k in target_bindings if k not in seen_keys]
         if missing_new_keys:
             new_lines.append("")
-            new_lines.append("# UNO Q LAN Gateway Binding (migrated)")
+            new_lines.append("# UNO Q LAN / TLS Bindings (migrated)")
             for k in missing_new_keys:
-                new_lines.append(f"{k}={lan_bindings[k]}")
+                new_lines.append(f"{k}={target_bindings[k]}")
 
         write_atomic_secret(env_file, "\n".join(new_lines) + "\n")
-        print("[INFO]  Migrated unoQ_docker/compose/.env host bindings to UNO Q LAN profile (InfluxDB credentials preserved).")
+        print("[INFO]  Migrated unoQ_docker/compose/.env bindings to UNO Q LAN + Mosquitto TLS profile (InfluxDB credentials preserved).")
     else:
         os.chmod(env_file, 0o600)
         print("[INFO]  Existing unoQ_docker/compose/.env validated and preserved.")
@@ -349,39 +394,10 @@ PY
 }
 
 # ------------------------------------------------------------------------------
-# D. Validate Configured LAN IP Assignment & Host Port Availability
+# D. Validate Configured Host Bindings & Port Availability
 # ------------------------------------------------------------------------------
-validate_lan_ip_assigned() {
-  log_info "Step C0: Verifying UNO Q LAN IP (${UNOQ_LAN_IP}) is assigned to this host..."
-  python3 - "$UNOQ_LAN_IP" <<'PY'
-import shutil
-import socket
-import subprocess
-import sys
-
-ip_addr = sys.argv[1]
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-try:
-    sock.bind((ip_addr, 0))
-except OSError as exc:
-    print(
-        f"ERROR: Target UNO Q LAN IP '{ip_addr}' is NOT assigned to any local interface on this host ({exc}).",
-        file=sys.stderr,
-    )
-    if shutil.which("ip"):
-        addrs = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True)
-        if addrs.stdout.strip():
-            print("Assigned IPv4 addresses on this host:", file=sys.stderr)
-            print(addrs.stdout.strip(), file=sys.stderr)
-    sys.exit(1)
-finally:
-    sock.close()
-print(f"[INFO]  Confirmed LAN IP {ip_addr} is assigned to this host.")
-PY
-}
-
 validate_lan_ip_and_ports() {
-  log_info "Step D: Validating UNO Q LAN IP assignment and checking host ports for conflicts..."
+  log_info "Step D: Checking configured host bindings and ports for conflicts..."
 
   python3 - "$ENV_FILE" "$UNOQ_LAN_IP" <<'PY'
 import json
@@ -403,30 +419,26 @@ for raw in env_file.read_text(encoding="utf-8").splitlines():
     cfg[k.strip()] = v.strip()
 
 services = [
-    ("mosquitto", "unoq_mosquitto", "MOSQUITTO_HOST_BIND", "MOSQUITTO_HOST_PORT", "1883"),
-    ("influxdb", "unoq_influxdb", "INFLUXDB_HOST_BIND", "INFLUXDB_HOST_PORT", "8086"),
-    ("node_red", "unoq_node_red", "NODERED_HOST_BIND", "NODERED_HOST_PORT", "1880"),
-    ("dozzle", "unoq_dozzle", "DOZZLE_HOST_BIND", "DOZZLE_HOST_PORT", "8080"),
-    ("gateway", "unoq_gateway", "GATEWAY_HOST_BIND", "GATEWAY_HOST_PORT", "8090"),
+    ("mosquitto (loopback plain)", "unoq_mosquitto", "MOSQUITTO_HOST_BIND", "MOSQUITTO_HOST_PORT", "127.0.0.1"),
+    ("mosquitto (LAN TLS)", "unoq_mosquitto", "MOSQUITTO_TLS_HOST_BIND", "MOSQUITTO_TLS_HOST_PORT", expected_lan_ip),
+    ("influxdb", "unoq_influxdb", "INFLUXDB_HOST_BIND", "INFLUXDB_HOST_PORT", expected_lan_ip),
+    ("node_red", "unoq_node_red", "NODERED_HOST_BIND", "NODERED_HOST_PORT", expected_lan_ip),
+    ("dozzle", "unoq_dozzle", "DOZZLE_HOST_BIND", "DOZZLE_HOST_PORT", expected_lan_ip),
+    ("gateway", "unoq_gateway", "GATEWAY_HOST_BIND", "GATEWAY_HOST_PORT", expected_lan_ip),
 ]
 
-# 1. Validate configured bindings match expected LAN IP and valid integer ports
-bind_ips: set[str] = set()
 targets: list[tuple[str, str, str, int]] = []
-for svc, cname, bind_key, port_key, default_port in services:
+for svc, cname, bind_key, port_key, exp_ip in services:
     bind_ip = cfg.get(bind_key, "")
     port_str = cfg.get(port_key, "")
     if not bind_ip or not port_str:
         print(f"ERROR: Missing {bind_key} or {port_key} in {env_file}.", file=sys.stderr)
         sys.exit(1)
     if bind_ip == "0.0.0.0":
-        print(f"ERROR: {bind_key} must not be 0.0.0.0; expected {expected_lan_ip}.", file=sys.stderr)
+        print(f"ERROR: {bind_key} must not be 0.0.0.0; expected {exp_ip}.", file=sys.stderr)
         sys.exit(1)
-    if bind_ip != expected_lan_ip:
-        print(
-            f"ERROR: {bind_key} is '{bind_ip}', expected UNO Q LAN IP '{expected_lan_ip}'.",
-            file=sys.stderr,
-        )
+    if bind_ip != exp_ip:
+        print(f"ERROR: {bind_key} is '{bind_ip}', expected '{exp_ip}'.", file=sys.stderr)
         sys.exit(1)
     try:
         port_num = int(port_str)
@@ -435,30 +447,8 @@ for svc, cname, bind_key, port_key, default_port in services:
     except ValueError:
         print(f"ERROR: Invalid port '{port_str}' for {port_key}.", file=sys.stderr)
         sys.exit(1)
-    bind_ips.add(bind_ip)
     targets.append((svc, cname, bind_ip, port_num))
 
-# 2. Verify that expected_lan_ip is actually assigned to this host
-for ip_addr in sorted(bind_ips):
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        sock.bind((ip_addr, 0))
-    except OSError as exc:
-        print(
-            f"ERROR: Configured LAN IP '{ip_addr}' is NOT assigned to any local interface on this host ({exc}).",
-            file=sys.stderr,
-        )
-        if shutil.which("ip"):
-            addrs = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True)
-            if addrs.stdout.strip():
-                print("Assigned IPv4 addresses on this host:", file=sys.stderr)
-                print(addrs.stdout.strip(), file=sys.stderr)
-        sys.exit(1)
-    finally:
-        sock.close()
-print(f"[INFO]  Confirmed LAN IP {expected_lan_ip} is assigned to this host.")
-
-# 3. Check each host port for conflicts (allowing existing running unoq_* container if already bound to same ip:port)
 def container_owns_binding(cname: str, ip_addr: str, port_num: int) -> bool:
     res = subprocess.run(
         ["docker", "inspect", "--format", "{{.State.Running}} {{json .NetworkSettings.Ports}}", cname],
@@ -503,15 +493,110 @@ if conflicts:
             print(ss_out.stdout.strip(), file=sys.stderr)
     sys.exit(1)
 
-print("[INFO]  All 5 requested UNO Q LAN ports (1883, 8086, 1880, 8080, 8090) are available.")
+print("[INFO]  All host ports (127.0.0.1:11883 and 192.168.68.129:8883/8086/1880/8080/8090) are available.")
 PY
 }
 
 # ------------------------------------------------------------------------------
-# E. Controlled Staged Image Pulls (with >= 700 MB root free-space check)
+# E. Generate/Validate Mosquitto Server-Auth TLS Certificates (Idempotent)
+# ------------------------------------------------------------------------------
+ensure_mosquitto_tls_certs() {
+  log_info "Step E: Validating or generating Mosquitto CA & server TLS certificates..."
+
+  local ca_crt="${MOSQUITTO_CERTS_DIR}/ca.crt"
+  local srv_crt="${MOSQUITTO_CERTS_DIR}/server.crt"
+  local srv_key="${MOSQUITTO_CERTS_DIR}/server.key"
+  local ca_key="${MOSQUITTO_CA_PRIVATE_DIR}/ca.key"
+
+  local has_ca_crt=0 has_srv_crt=0 has_srv_key=0
+  run_privileged test -f "$ca_crt" && has_ca_crt=1
+  run_privileged test -f "$srv_crt" && has_srv_crt=1
+  run_privileged test -f "$srv_key" && has_srv_key=1
+
+  if [ "$has_ca_crt" -eq 1 ] && [ "$has_srv_crt" -eq 1 ] && [ "$has_srv_key" -eq 1 ]; then
+    run_privileged openssl verify -CAfile "$ca_crt" "$srv_crt" >/dev/null 2>&1 \
+      || die "Existing Mosquitto server.crt failed verification against ca.crt."
+
+    local crt_pub key_pub
+    crt_pub="$(run_privileged openssl x509 -in "$srv_crt" -pubkey -noout)"
+    key_pub="$(run_privileged openssl pkey -in "$srv_key" -pubout)"
+    [ "$crt_pub" = "$key_pub" ] || die "Existing Mosquitto server.crt does not match server.key."
+
+    run_privileged openssl x509 -in "$srv_crt" -noout -text | grep -q "IP Address:${UNOQ_LAN_IP}" \
+      || die "Existing Mosquitto server.crt is missing SAN IP Address:${UNOQ_LAN_IP}."
+
+    run_privileged chown 1883:1883 "$MOSQUITTO_CERTS_DIR" "$ca_crt" "$srv_crt" "$srv_key"
+    run_privileged chmod 755 "$MOSQUITTO_CERTS_DIR"
+    run_privileged chmod 644 "$ca_crt" "$srv_crt"
+    run_privileged chmod 600 "$srv_key"
+    log_info "Existing Mosquitto TLS certificates validated and preserved."
+    return 0
+  fi
+
+  if [ "$has_ca_crt" -eq 1 ] || [ "$has_srv_crt" -eq 1 ] || [ "$has_srv_key" -eq 1 ]; then
+    if [ "$has_ca_crt" -eq 1 ] && ! run_privileged test -f "$ca_key"; then
+      die "Incomplete Mosquitto certificate set in ${MOSQUITTO_CERTS_DIR} and ca.key is missing. Clean partial certs or restore missing files."
+    fi
+  fi
+
+  local tmp_dir
+  tmp_dir="$(mktemp -d "${MOSQUITTO_CA_PRIVATE_DIR}/.cert_gen.XXXXXX")"
+  chmod 700 "$tmp_dir"
+  trap 'rm -rf "$tmp_dir"' RETURN
+
+  if [ "$has_ca_crt" -eq 1 ] && run_privileged test -f "$ca_key"; then
+    log_info "Reusing existing Mosquitto CA to issue server certificate..."
+    run_privileged cp "$ca_crt" "${tmp_dir}/ca.crt"
+    run_privileged cp "$ca_key" "${tmp_dir}/ca.key"
+  else
+    log_info "Generating local Mosquitto CA certificate (RSA 2048, 10-year validity)..."
+    openssl genrsa -out "${tmp_dir}/ca.key" 2048 >/dev/null 2>&1
+    chmod 600 "${tmp_dir}/ca.key"
+    openssl req -x509 -new -nodes -key "${tmp_dir}/ca.key" -sha256 -days 3650 \
+      -subj "/C=IN/O=UNOQ-Edge-Gateway/CN=UNOQ-MQTT-CA" \
+      -addext "basicConstraints=critical,CA:TRUE" \
+      -addext "keyUsage=critical,keyCertSign,cRLSign" \
+      -out "${tmp_dir}/ca.crt" >/dev/null 2>&1
+    run_privileged install -o root -g root -m 0600 "${tmp_dir}/ca.key" "$ca_key"
+  fi
+
+  cat > "${tmp_dir}/server_ext.cnf" <<EOF
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:mosquitto,DNS:localhost,DNS:unoq_mosquitto,IP:${UNOQ_LAN_IP},IP:127.0.0.1
+EOF
+
+  log_info "Generating Mosquitto server certificate signed by local CA (SAN: ${UNOQ_LAN_IP}, 127.0.0.1, mosquitto, localhost)..."
+  openssl genrsa -out "${tmp_dir}/server.key" 2048 >/dev/null 2>&1
+  chmod 600 "${tmp_dir}/server.key"
+  openssl req -new -key "${tmp_dir}/server.key" \
+    -subj "/C=IN/O=UNOQ-Edge-Gateway/CN=${UNOQ_LAN_IP}" \
+    -out "${tmp_dir}/server.csr" >/dev/null 2>&1
+  openssl x509 -req -in "${tmp_dir}/server.csr" \
+    -CA "${tmp_dir}/ca.crt" -CAkey "${tmp_dir}/ca.key" -CAcreateserial \
+    -out "${tmp_dir}/server.crt" -days 825 -sha256 \
+    -extfile "${tmp_dir}/server_ext.cnf" >/dev/null 2>&1
+
+  openssl verify -CAfile "${tmp_dir}/ca.crt" "${tmp_dir}/server.crt" >/dev/null 2>&1 \
+    || die "Generated server.crt failed CA verification."
+
+  run_privileged chown 1883:1883 "$MOSQUITTO_CERTS_DIR"
+  run_privileged chmod 755 "$MOSQUITTO_CERTS_DIR"
+  run_privileged install -o 1883 -g 1883 -m 0644 "${tmp_dir}/ca.crt" "$ca_crt"
+  run_privileged install -o 1883 -g 1883 -m 0644 "${tmp_dir}/server.crt" "$srv_crt"
+  run_privileged install -o 1883 -g 1883 -m 0600 "${tmp_dir}/server.key" "$srv_key"
+
+  rm -rf "$tmp_dir"
+  trap - RETURN
+  log_info "Generated Mosquitto CA and server TLS certificates in ${MOSQUITTO_CERTS_DIR}."
+}
+
+# ------------------------------------------------------------------------------
+# F. Controlled Staged Image Pulls (with >= 700 MB root free-space check)
 # ------------------------------------------------------------------------------
 pull_pinned_images() {
-  log_info "Step E: Checking/pulling pinned ARM64-compatible Docker images..."
+  log_info "Step F: Checking/pulling pinned ARM64-compatible Docker images..."
   local img
   for img in "${PINNED_IMAGES[@]}"; do
     require_root_free_space "pulling ${img}"
@@ -525,17 +610,17 @@ pull_pinned_images() {
 }
 
 # ------------------------------------------------------------------------------
-# F. Compose Validation, Build, Startup, Health Wait, and Verification
+# G. Compose Validation, Build, Startup, Health Wait, and TLS Smoke Verification
 # ------------------------------------------------------------------------------
 deploy_and_verify() {
-  log_info "Step F: Validating Docker Compose configuration..."
+  log_info "Step G: Validating Docker Compose configuration..."
   compose_cmd config -q
 
   require_root_free_space "building gateway image"
   log_info "Building gateway image..."
   compose_cmd build gateway
 
-  log_info "Starting/reconciling Stage 1 services on ${UNOQ_LAN_IP} (never using down -v)..."
+  log_info "Starting/reconciling Stage 1 services (never using down -v)..."
   compose_cmd up -d --remove-orphans
 
   log_info "Waiting up to ${HEALTH_WAIT_TIMEOUT_SEC}s for all containers to report healthy..."
@@ -575,22 +660,30 @@ deploy_and_verify() {
 }
 
 verify_stack_runtime() {
-  log_info "Verifying UNO Q LAN bindings, persistence, and internal/external connectivity..."
+  log_info "Verifying Mosquitto TLS (port 8883), LAN bindings, persistence, and connectivity..."
 
-  # 1. Mosquitto anonymous dev broker check (no -u/-P required)
+  # 1. Mosquitto plaintext loopback health + TLS pub/sub inside container using ca.crt (server auth only)
   docker exec unoq_mosquitto mosquitto_sub -h 127.0.0.1 -p 1883 -t '$SYS/broker/uptime' -C 1 -W 3 >/dev/null \
-    || die "Mosquitto anonymous check failed."
-  log_info "  [OK] Mosquitto healthy (allow_anonymous=true on ${UNOQ_LAN_IP}:1883)."
+    || die "Mosquitto internal loopback check failed."
+
+  docker exec unoq_mosquitto sh -c '
+    mosquitto_pub -h 127.0.0.1 -p 8883 --cafile /mosquitto/unoq_mosquitto_certs/ca.crt -t "gateway01/tls_smoke/test" -m "{\"tls\":\"ok\"}" -r &&
+    out="$(mosquitto_sub -h 127.0.0.1 -p 8883 --cafile /mosquitto/unoq_mosquitto_certs/ca.crt -t "gateway01/tls_smoke/test" -C 1 -W 3)" &&
+    echo "$out" | grep -q "ok" &&
+    mosquitto_pub -h 127.0.0.1 -p 8883 --cafile /mosquitto/unoq_mosquitto_certs/ca.crt -t "gateway01/tls_smoke/test" -n -r
+  ' >/dev/null || die "Mosquitto TLS pub/sub smoke test failed."
+  log_info "  [OK] Mosquitto TLS pub/sub verified with ca.crt (server-only auth)."
 
   # 2. InfluxDB ping and persistence file
   docker exec unoq_influxdb influx ping >/dev/null || die "InfluxDB ping failed."
   run_privileged test -f "$INFLUX_BOLT_FILE" || die "InfluxDB persistence database (influxd.bolt) missing."
   log_info "  [OK] InfluxDB healthy and persistent bolt store initialized."
 
-  # 3. Node-RED, Dozzle, and Gateway HTTP checks via LAN-bound host mappings + internal Gateway check
-  python3 - "$ENV_FILE" <<'PY'
+  # 3. Verify LAN TLS handshake on 192.168.68.129:8883, HTTP endpoints, and exact Docker port bindings
+  python3 - "$ENV_FILE" "${MOSQUITTO_CERTS_DIR}/ca.crt" <<'PY'
 import json
 import socket
+import ssl
 import subprocess
 import sys
 import urllib.request
@@ -603,6 +696,29 @@ for raw in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
         continue
     k, v = line.split("=", 1)
     cfg[k.strip()] = v.strip()
+
+ca_crt = sys.argv[2]
+tls_host = cfg["MOSQUITTO_TLS_HOST_BIND"]
+tls_port = int(cfg["MOSQUITTO_TLS_HOST_PORT"])
+
+# Verify TLS handshake with ca.crt succeeds and validates SAN IP 192.168.68.129
+ctx_ok = ssl.create_default_context(cafile=ca_crt)
+with socket.create_connection((tls_host, tls_port), timeout=4) as raw_sock:
+    with ctx_ok.wrap_socket(raw_sock, server_hostname=tls_host) as tls_sock:
+        cert = tls_sock.getpeercert()
+        if not cert:
+            print("ERROR: No peer certificate returned by Mosquitto TLS listener.", file=sys.stderr)
+            sys.exit(1)
+
+# Verify untrusted connection (without our CA) is rejected
+ctx_untrusted = ssl.create_default_context()
+try:
+    with socket.create_connection((tls_host, tls_port), timeout=4) as raw_sock:
+        with ctx_untrusted.wrap_socket(raw_sock, server_hostname=tls_host):
+            print("ERROR: Untrusted TLS client unexpectedly trusted Mosquitto cert!", file=sys.stderr)
+            sys.exit(1)
+except ssl.SSLCertVerificationError:
+    pass
 
 nr_url = f"http://{cfg['NODERED_HOST_BIND']}:{cfg['NODERED_HOST_PORT']}/"
 dz_url = f"http://{cfg['DOZZLE_HOST_BIND']}:{cfg['DOZZLE_HOST_PORT']}/"
@@ -623,13 +739,14 @@ if gw_payload.get("status") != "ok":
     print(f"ERROR: Unexpected Gateway health payload: {gw_payload}", file=sys.stderr)
     sys.exit(1)
 
-# Also verify LAN-bound InfluxDB TCP port is listening
 with socket.create_connection((cfg["INFLUXDB_HOST_BIND"], int(cfg["INFLUXDB_HOST_PORT"])), timeout=3):
     pass
 
-# Verify exact Docker inspect port bindings match .env
 expected_bindings = {
-    "unoq_mosquitto": [f"{cfg['MOSQUITTO_HOST_BIND']}:{cfg['MOSQUITTO_HOST_PORT']}"],
+    "unoq_mosquitto": sorted([
+        f"{cfg['MOSQUITTO_HOST_BIND']}:{cfg['MOSQUITTO_HOST_PORT']}",
+        f"{cfg['MOSQUITTO_TLS_HOST_BIND']}:{cfg['MOSQUITTO_TLS_HOST_PORT']}",
+    ]),
     "unoq_influxdb": [f"{cfg['INFLUXDB_HOST_BIND']}:{cfg['INFLUXDB_HOST_PORT']}"],
     "unoq_node_red": [f"{cfg['NODERED_HOST_BIND']}:{cfg['NODERED_HOST_PORT']}"],
     "unoq_dozzle": [f"{cfg['DOZZLE_HOST_BIND']}:{cfg['DOZZLE_HOST_PORT']}"],
@@ -638,12 +755,12 @@ expected_bindings = {
 for cname, exp in expected_bindings.items():
     out = subprocess.check_output(["docker", "inspect", "--format", "{{json .NetworkSettings.Ports}}", cname], text=True)
     ports = json.loads(out) or {}
-    actual = [f"{item.get('HostIp')}:{item.get('HostPort')}" for entries in ports.values() if entries for item in entries]
+    actual = sorted([f"{item.get('HostIp')}:{item.get('HostPort')}" for entries in ports.values() if entries for item in entries])
     if actual != exp:
         print(f"ERROR: Container {cname} host bindings {actual} != {exp}", file=sys.stderr)
         sys.exit(1)
 PY
-  log_info "  [OK] Node-RED, Dozzle, and Gateway /health reachable via ${UNOQ_LAN_IP} host bindings."
+  log_info "  [OK] TLS handshake on ${UNOQ_LAN_IP}:8883 (ca.crt verified, untrusted rejected) and LAN endpoints ok."
 
   # 4. Internal Gateway health, SQLite DB, and Docker DNS/TCP to mosquitto & influxdb
   docker exec unoq_gateway python -c "
@@ -652,26 +769,28 @@ r = urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)
 assert r.status == 200, r.status
 data = json.loads(r.read().decode())
 assert data.get('status') == 'ok', data
-for host, port in (('mosquitto', 1883), ('influxdb', 8086)):
+for host, port in (('mosquitto', 1883), ('mosquitto', 8883), ('influxdb', 8086)):
     with socket.create_connection((host, port), timeout=3):
         pass
 " || die "Gateway internal health or network connectivity verification failed."
   test -f "${REPO_ROOT}/unoQ_gateway/data/gateway.db" || die "Gateway SQLite DB was not initialized."
-  log_info "  [OK] Gateway internal /health, SQLite DB, and Docker DNS/TCP to mosquitto & influxdb verified."
+  log_info "  [OK] Gateway internal /health, SQLite DB, and Docker DNS/TCP (mosquitto:1883/8883, influxdb:8086) verified."
 }
 
 main() {
-  log_info "Starting UNO Q Stage 1 deployment (LAN profile ${UNOQ_LAN_IP}) from: ${REPO_ROOT}"
+  log_info "Starting UNO Q Stage 1 deployment (LAN + Mosquitto TLS ${UNOQ_LAN_IP}:8883) from: ${REPO_ROOT}"
   validate_system
   prepare_directories
   validate_lan_ip_assigned
   ensure_env_file
   validate_lan_ip_and_ports
+  ensure_mosquitto_tls_certs
   pull_pinned_images
   deploy_and_verify
 
-  log_info "UNO Q Stage 1 LAN deployment completed successfully."
-  log_info "Environment file (mode 0600, excluded from Git): ${ENV_FILE}"
+  log_info "UNO Q Stage 1 deployment with Mosquitto TLS completed successfully."
+  log_info "Environment file (mode 0600, excluded from Git)   : ${ENV_FILE}"
+  log_info "ESP32 public CA certificate (embed in firmware)    : ${MOSQUITTO_CERTS_DIR}/ca.crt"
 }
 
 main "$@"

@@ -1,0 +1,1 @@
+# Keep empty runtime certificate mount directory tracked; generated certs/keys are ignored by .gitignore

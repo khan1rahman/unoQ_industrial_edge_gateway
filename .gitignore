@@ -12,9 +12,12 @@ terminal/
 *.pfx
 *.crt
 *.cer
+*.csr
+*.srl
 secrets/
 credentials/
 certificates/private/
+unoQ_docker/mosquitto/ca_private/
 unoQ_docker/mosquitto/secrets/
 unoQ_docker/mosquitto/config/passwd
 unoQ_docker/mosquitto/config/passwd.*
@@ -79,6 +82,10 @@ unoQ_docker/mosquitto/data/*
 
 unoQ_docker/mosquitto/log/*
 !unoQ_docker/mosquitto/log/.gitkeep
+
+!unoQ_docker/mosquitto/unoq_mosquitto_certs/
+unoQ_docker/mosquitto/unoq_mosquitto_certs/*
+!unoQ_docker/mosquitto/unoq_mosquitto_certs/.gitkeep
 
 !unoQ_docker/influxdb/data/
 unoQ_docker/influxdb/data/*

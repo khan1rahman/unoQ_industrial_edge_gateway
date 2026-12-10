@@ -33,8 +33,11 @@ services:
       - edge_internal
     ports:
       - "${MOSQUITTO_HOST_BIND:-127.0.0.1}:${MOSQUITTO_HOST_PORT:-11883}:1883"
+      - "${MOSQUITTO_TLS_HOST_BIND:-127.0.0.1}:${MOSQUITTO_TLS_HOST_PORT:-18883}:8883"
     volumes:
       - ../mosquitto/config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ../mosquitto/config/tls01.conf:/mosquitto/config/conf.d/tls01.conf:ro
+      - ../mosquitto/unoq_mosquitto_certs:/mosquitto/unoq_mosquitto_certs:ro
       - ../mosquitto/data:/mosquitto/data
       - ../mosquitto/log:/mosquitto/log
     healthcheck:
