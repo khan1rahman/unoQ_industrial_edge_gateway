@@ -1,0 +1,47 @@
+# Exclude non-Docker files, secrets, and runtime data from Docker build contexts
+.git/
+.gitignore
+.env
+.env.*
+!.env.example
+
+# Secrets and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+secrets/
+credentials/
+certificates/
+
+# Unrelated modules and documentation
+architecture/
+aws_integration/
+backend/
+docs/
+esp12f_devices/
+esp32_devices/
+frontend/
+scripts/
+terminal/
+tests/
+unoQ_hardware_interface/
+unoQ_server_configs/
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Local databases and logs
+*.db
+*.sqlite
+*.sqlite3
+*.log
+logs/
+data/
+runtime_data/

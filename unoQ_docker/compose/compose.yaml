@@ -1,0 +1,172 @@
+# UNO Q Industrial Edge Gateway - Docker Compose Foundation
+#
+# Target platform : Arduino UNO Q (Debian 13 ARM64)
+# Deployment root : /home/arduino/unoq_edge_gateway
+#
+# Services:
+#   - mosquitto : Local MQTT broker for field devices and internal messaging
+#   - influxdb  : InfluxDB 2.x time-series storage for telemetry
+#   - node_red  : Local flow automation and prototyping UI
+#   - dozzle    : Lightweight read-only container log monitor
+#   - gateway   : Python edge gateway application placeholder
+#
+# FastAPI backend and web frontend will be added in a subsequent stage.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2.0.22
+    container_name: unoq_mosquitto
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - edge_internal
+    ports:
+      - "${MOSQUITTO_HOST_BIND:-127.0.0.1}:${MOSQUITTO_HOST_PORT:-11883}:1883"
+    volumes:
+      - ../mosquitto/config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ../mosquitto/data:/mosquitto/data
+      - ../mosquitto/log:/mosquitto/log
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -h localhost -p 1883 -t '$$SYS/broker/uptime' -C 1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *default-logging
+
+  influxdb:
+    image: influxdb:2.7.12-alpine
+    container_name: unoq_influxdb
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - edge_internal
+    ports:
+      - "${INFLUXDB_HOST_BIND:-127.0.0.1}:${INFLUXDB_HOST_PORT:-18086}:8086"
+    environment:
+      TZ: ${TZ:-UTC}
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: ${INFLUXDB_INIT_USERNAME:?Set INFLUXDB_INIT_USERNAME in .env}
+      DOCKER_INFLUXDB_INIT_PASSWORD: ${INFLUXDB_INIT_PASSWORD:?Set INFLUXDB_INIT_PASSWORD in .env}
+      DOCKER_INFLUXDB_INIT_ORG: ${INFLUXDB_INIT_ORG:-unoq_edge}
+      DOCKER_INFLUXDB_INIT_BUCKET: ${INFLUXDB_INIT_BUCKET:-telemetry_raw}
+      DOCKER_INFLUXDB_INIT_RETENTION: ${INFLUXDB_INIT_RETENTION:-30d}
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: ${INFLUXDB_INIT_ADMIN_TOKEN:?Set INFLUXDB_INIT_ADMIN_TOKEN in .env}
+    volumes:
+      - ../influxdb/data:/var/lib/influxdb2
+      - ../influxdb/config:/etc/influxdb2
+    healthcheck:
+      test: ["CMD", "influx", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    logging: *default-logging
+
+  node_red:
+    image: nodered/node-red:4.0.9
+    container_name: unoq_node_red
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - edge_internal
+    ports:
+      - "${NODERED_HOST_BIND:-127.0.0.1}:${NODERED_HOST_PORT:-11880}:1880"
+    environment:
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ../node_red/data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "require('http').get('http://127.0.0.1:1880/', (res) => process.exit(res.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging: *default-logging
+
+  dozzle:
+    image: amir20/dozzle:v8.14.12
+    container_name: unoq_dozzle
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - edge_internal
+    ports:
+      - "${DOZZLE_HOST_BIND:-127.0.0.1}:${DOZZLE_HOST_PORT:-18080}:8080"
+    environment:
+      DOZZLE_NO_ANALYTICS: "true"
+      DOZZLE_ENABLE_ACTIONS: "false"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ../dozzle/data:/data
+    healthcheck:
+      test: ["CMD", "/dozzle", "healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    logging: *default-logging
+
+  gateway:
+    build:
+      context: ../..
+      dockerfile: unoQ_docker/gateway/Dockerfile
+    image: unoq-edge-gateway:${GATEWAY_IMAGE_TAG:-0.1.0-dev}
+    container_name: unoq_gateway
+    init: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - edge_internal
+    environment:
+      TZ: ${TZ:-UTC}
+      GATEWAY_ID: ${GATEWAY_ID:-unoq_gateway_01}
+      GATEWAY_ENV: ${GATEWAY_ENV:-development}
+      GATEWAY_LOG_LEVEL: ${GATEWAY_LOG_LEVEL:-INFO}
+      GATEWAY_HEARTBEAT_INTERVAL_SEC: ${GATEWAY_HEARTBEAT_INTERVAL_SEC:-30}
+      GATEWAY_CONFIG_PATH: /app/config/gateway.json
+      GATEWAY_HEALTH_PORT: "8090"
+      MQTT_BROKER_HOST: ${MQTT_BROKER_HOST:-mosquitto}
+      MQTT_BROKER_PORT: ${MQTT_BROKER_PORT:-1883}
+      INFLUXDB_URL: ${INFLUXDB_URL:-http://influxdb:8086}
+      INFLUXDB_ORG: ${INFLUXDB_INIT_ORG:-unoq_edge}
+      INFLUXDB_BUCKET: ${INFLUXDB_INIT_BUCKET:-telemetry_raw}
+      SQLITE_DB_PATH: /var/lib/unoq_gateway/gateway.db
+    volumes:
+      - ../../unoQ_gateway/config:/app/config:ro
+      - ../../unoQ_gateway/data:/var/lib/unoq_gateway
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3); raise SystemExit(0 if r.status == 200 else 1)"
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging: *default-logging
+
+networks:
+  edge_internal:
+    name: unoq_edge_internal
+    driver: bridge

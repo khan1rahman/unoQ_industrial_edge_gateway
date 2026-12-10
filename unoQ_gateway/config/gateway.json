@@ -1,0 +1,10 @@
+{
+  "gateway_id": "unoq_gateway_01",
+  "mode": "placeholder",
+  "heartbeat_interval_sec": 30,
+  "dependencies": {
+    "mqtt_host": "mosquitto",
+    "mqtt_port": 1883,
+    "influxdb_url": "http://influxdb:8086"
+  }
+}

@@ -56,6 +56,39 @@ build/
 *.db-wal
 data/
 runtime_data/
+influxd.bolt
+influxd.sqlite
+influx-configs
+mosquitto.db
+flows_cred.json
+
+# Persistent Docker bind-mount directories: ignore runtime contents, track .gitkeep
+!unoQ_docker/mosquitto/data/
+unoQ_docker/mosquitto/data/*
+!unoQ_docker/mosquitto/data/.gitkeep
+
+unoQ_docker/mosquitto/log/*
+!unoQ_docker/mosquitto/log/.gitkeep
+
+!unoQ_docker/influxdb/data/
+unoQ_docker/influxdb/data/*
+!unoQ_docker/influxdb/data/.gitkeep
+
+unoQ_docker/influxdb/config/*
+!unoQ_docker/influxdb/config/.gitkeep
+!unoQ_docker/influxdb/config/README.md
+
+!unoQ_docker/node_red/data/
+unoQ_docker/node_red/data/*
+!unoQ_docker/node_red/data/.gitkeep
+
+!unoQ_docker/dozzle/data/
+unoQ_docker/dozzle/data/*
+!unoQ_docker/dozzle/data/.gitkeep
+
+!unoQ_gateway/data/
+unoQ_gateway/data/*
+!unoQ_gateway/data/.gitkeep
 
 # Logs and temporary files
 *.log
