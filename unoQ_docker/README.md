@@ -10,7 +10,7 @@ Target platform: Arduino UNO Q (Debian 13 ARM64, checkout path: `/home/arduino/u
 
 | Service | Image | UNO Q LAN Binding (`unoQ`) | Windows Local Binding | Auth Status (Dev Phase) |
 |---|---|---|---|---|
-| `mosquitto` | `eclipse-mosquitto:2.0.22` | `192.168.68.129:8883 -> 8883` (TLS), `127.0.0.1:11883 -> 1883` | `127.0.0.1:18883 -> 8883` (TLS), `127.0.0.1:11883 -> 1883` | Server-only TLS (`ca.crt`); `allow_anonymous true` (ACLs/auth later) |
+| `mosquitto` | `eclipse-mosquitto:2.0.22` | `192.168.68.129:8883 -> 8883` (TLS), `127.0.0.1:11883 -> 1883` | `127.0.0.1:18883 -> 8883` (TLS), `127.0.0.1:11883 -> 1883` | Server-only TLS (`ca.crt`), `allow_anonymous false`, Dynamic Security ACLs |
 | `influxdb` | `influxdb:2.7.12-alpine` | `192.168.68.129:8086 -> 8086` | `127.0.0.1:18086 -> 8086` | Auto-generated admin credentials & token |
 | `node_red` | `nodered/node-red:4.0.9` | `192.168.68.129:1880 -> 1880` | `127.0.0.1:11880 -> 1880` | Disabled in initial dev (added later) |
 | `dozzle` | `amir20/dozzle:v8.14.12` | `192.168.68.129:8080 -> 8080` | `127.0.0.1:18080 -> 8080` | Disabled in initial dev (added later) |
@@ -60,6 +60,7 @@ See [docs/deployment/unoq_deployment.md](../docs/deployment/unoq_deployment.md) 
 | `mosquitto` | `unoQ_docker/mosquitto/data` | `/mosquitto/data` | `1883:1883` | MQTT persistence database (`mosquitto.db`) |
 | `mosquitto` | `unoQ_docker/mosquitto/log` | `/mosquitto/log` | `1883:1883` | Broker log directory (stdout logging enabled) |
 | `mosquitto` | `unoQ_docker/mosquitto/unoq_mosquitto_certs` | `/mosquitto/unoq_mosquitto_certs` (`ro`) | `1883:1883` | Generated `ca.crt`, `server.crt`, `server.key` (ignored by Git) |
+| `mosquitto` | `unoQ_docker/mosquitto/dynsec` | `/mosquitto/dynsec` (`rw`) | `1883:1883` | Mosquitto Dynamic Security `dynamic-security.json` (ignored by Git) |
 | `influxdb` | `unoQ_docker/influxdb/data` | `/var/lib/influxdb2` | `1000:1000` | InfluxDB 2.x time-series engine and buckets |
 | `influxdb` | `unoQ_docker/influxdb/config` | `/etc/influxdb2` | `1000:1000` | InfluxDB runtime configuration (`influx-configs`) |
 | `node_red` | `unoQ_docker/node_red/data` | `/data` | `1000:1000` | Node-RED `settings.js`, flows, and runtime state |

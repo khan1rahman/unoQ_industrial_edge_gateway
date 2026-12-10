@@ -1,9 +1,8 @@
-"""Minimal placeholder entry point for the UNO Q Edge Gateway container."""
+"""Entry point for the UNO Q Edge Gateway service."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
@@ -11,9 +10,11 @@ import os
 from pathlib import Path
 import signal
 import socket
-import sqlite3
 import threading
 from urllib.parse import urlparse
+
+from app.device_manager.repository import GatewayDatabase
+from app.protocol_manager.mqtt_gatekeeper import GatekeeperConfig, MqttGatekeeper
 
 
 @dataclass(frozen=True)
@@ -24,10 +25,21 @@ class GatewaySettings:
     environment: str
     log_level: str
     heartbeat_interval_sec: int
+    heartbeat_timeout_sec: int
+    heartbeat_check_interval_sec: int
+    default_zone: str
+    default_subzone: str
+    default_location: str
+    topic_prefix: str
+    onboarding_request_topic: str
+    onboarding_status_topic: str
     health_host: str
     health_port: int
     mqtt_host: str
     mqtt_port: int
+    mqtt_username: str
+    mqtt_password: str
+    factory_onboarding_token: str
     influxdb_url: str
     sqlite_db_path: Path
 
@@ -46,6 +58,8 @@ def load_settings() -> GatewaySettings:
     config_path = Path(os.getenv("GATEWAY_CONFIG_PATH", "/app/config/gateway.json"))
     file_cfg = load_file_config(config_path)
     deps = file_cfg.get("dependencies", {}) if isinstance(file_cfg.get("dependencies"), dict) else {}
+    defaults = file_cfg.get("defaults", {}) if isinstance(file_cfg.get("defaults"), dict) else {}
+    topics = file_cfg.get("topics", {}) if isinstance(file_cfg.get("topics"), dict) else {}
 
     return GatewaySettings(
         gateway_id=os.getenv("GATEWAY_ID", str(file_cfg.get("gateway_id", "unoq_gateway_01"))),
@@ -55,36 +69,30 @@ def load_settings() -> GatewaySettings:
             5,
             int(os.getenv("GATEWAY_HEARTBEAT_INTERVAL_SEC", file_cfg.get("heartbeat_interval_sec", 30))),
         ),
+        heartbeat_timeout_sec=max(
+            5,
+            int(os.getenv("GATEWAY_HEARTBEAT_TIMEOUT_SEC", file_cfg.get("heartbeat_timeout_sec", 60))),
+        ),
+        heartbeat_check_interval_sec=max(
+            1,
+            int(os.getenv("GATEWAY_HEARTBEAT_CHECK_INTERVAL_SEC", file_cfg.get("heartbeat_check_interval_sec", 5))),
+        ),
+        default_zone=os.getenv("GATEWAY_DEFAULT_ZONE", str(defaults.get("zone", "zone01"))),
+        default_subzone=os.getenv("GATEWAY_DEFAULT_SUBZONE", str(defaults.get("subzone", "subzone01"))),
+        default_location=os.getenv("GATEWAY_DEFAULT_LOCATION", str(defaults.get("location", "default"))),
+        topic_prefix=str(topics.get("prefix", "unoq_gateway")),
+        onboarding_request_topic=str(topics.get("onboarding_request", "unoq_gateway/request/onboarding/")),
+        onboarding_status_topic=str(topics.get("onboarding_status", "unoq_gateway/status/onboarding")),
         health_host=os.getenv("GATEWAY_HEALTH_HOST", "0.0.0.0"),
         health_port=int(os.getenv("GATEWAY_HEALTH_PORT", "8090")),
         mqtt_host=os.getenv("MQTT_BROKER_HOST", str(deps.get("mqtt_host", "mosquitto"))),
         mqtt_port=int(os.getenv("MQTT_BROKER_PORT", deps.get("mqtt_port", 1883))),
+        mqtt_username=os.getenv("MQTT_BROKER_USERNAME", ""),
+        mqtt_password=os.getenv("MQTT_BROKER_PASSWORD", ""),
+        factory_onboarding_token=os.getenv("FACTORY_ONBOARDING_TOKEN", ""),
         influxdb_url=os.getenv("INFLUXDB_URL", str(deps.get("influxdb_url", "http://influxdb:8086"))),
         sqlite_db_path=Path(os.getenv("SQLITE_DB_PATH", "/var/lib/unoq_gateway/gateway.db")),
     )
-
-
-def init_sqlite_storage(db_path: Path) -> None:
-    """Verify SQLite volume accessibility and record placeholder startup timestamp."""
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(db_path, timeout=5.0) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS gateway_metadata (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            INSERT INTO gateway_metadata (key, value)
-            VALUES ('last_placeholder_start_utc', ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value
-            """,
-            (datetime.now(timezone.utc).isoformat(),),
-        )
-        conn.commit()
 
 
 def check_tcp_endpoint(host: str, port: int, timeout_sec: float = 2.0) -> bool:
@@ -104,61 +112,117 @@ def parse_host_port(url: str, default_port: int) -> tuple[str, int]:
     return host, port
 
 
-def start_health_server(settings: GatewaySettings) -> ThreadingHTTPServer:
-    """Start an internal-only HTTP health server for container health checks."""
+def start_http_server(
+    settings: GatewaySettings,
+    repo: GatewayDatabase,
+    gatekeeper: MqttGatekeeper,
+) -> ThreadingHTTPServer:
+    """Start HTTP health and internal device inspection server."""
 
-    class HealthHandler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
-            if self.path != "/health":
-                self.send_response(404)
-                self.end_headers()
-                return
-            payload = json.dumps(
-                {
-                    "status": "ok",
-                    "mode": "placeholder",
-                    "gateway_id": settings.gateway_id,
-                    "environment": settings.environment,
-                }
-            ).encode("utf-8")
-            self.send_response(200)
+    class GatewayHandler(BaseHTTPRequestHandler):
+        def _send_json(self, code: int, data: dict) -> None:
+            payload = json.dumps(data).encode("utf-8")
+            self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
 
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/health":
+                counts = repo.get_counts()
+                self._send_json(
+                    200,
+                    {
+                        "status": "ok",
+                        "mode": "gatekeeper",
+                        "gateway_id": settings.gateway_id,
+                        "environment": settings.environment,
+                        "mqtt_connected": gatekeeper.is_connected,
+                        **counts,
+                    },
+                )
+                return
+
+            if self.path == "/devices":
+                self._send_json(
+                    200,
+                    {
+                        "defaults": repo.get_defaults(),
+                        "authenticated_devices": repo.list_authenticated_devices(),
+                        "denied_devices": repo.list_denied_devices(),
+                    },
+                )
+                return
+
+            self._send_json(404, {"error": "not_found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path.startswith("/devices/") and self.path.endswith("/deny"):
+                device_id = self.path[len("/devices/") : -len("/deny")].strip("/")
+                removed = gatekeeper.revoke_device(device_id, reason="revoked_via_api")
+                if not removed:
+                    self._send_json(404, {"error": "device_not_found"})
+                    return
+                self._send_json(200, {"status": "denied", "device_id": device_id, "mac_id": removed["mac_id"]})
+                return
+            self._send_json(404, {"error": "not_found"})
+
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            # Silence routine healthcheck access logs to preserve disk/log budget.
             return
 
-    server = ThreadingHTTPServer((settings.health_host, settings.health_port), HealthHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True, name="health-server")
+    server = ThreadingHTTPServer((settings.health_host, settings.health_port), GatewayHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True, name="http-server")
     thread.start()
     return server
 
 
 def main() -> int:
-    """Run the placeholder gateway lifecycle until SIGTERM or SIGINT."""
+    """Run the UNO Q Edge Gateway lifecycle until SIGTERM or SIGINT."""
     settings = load_settings()
     logging.basicConfig(
         level=getattr(logging, settings.log_level, logging.INFO),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
-    logger = logging.getLogger("unoq_gateway.placeholder")
+    logger = logging.getLogger("unoq_gateway.core")
 
-    init_sqlite_storage(settings.sqlite_db_path)
-    logger.info(
-        "Gateway placeholder initialized (gateway_id=%s, env=%s, sqlite=%s)",
-        settings.gateway_id,
-        settings.environment,
-        settings.sqlite_db_path,
+    repo = GatewayDatabase(settings.sqlite_db_path)
+    repo.initialize(
+        default_zone=settings.default_zone,
+        default_subzone=settings.default_subzone,
+        default_location=settings.default_location,
     )
 
-    health_server = start_health_server(settings)
+    gatekeeper = MqttGatekeeper(
+        config=GatekeeperConfig(
+            gateway_id=settings.gateway_id,
+            mqtt_host=settings.mqtt_host,
+            mqtt_port=settings.mqtt_port,
+            mqtt_username=settings.mqtt_username,
+            mqtt_password=settings.mqtt_password,
+            factory_onboarding_token=settings.factory_onboarding_token,
+            onboarding_request_topic=settings.onboarding_request_topic,
+            onboarding_status_topic=settings.onboarding_status_topic,
+            topic_prefix=settings.topic_prefix,
+            heartbeat_timeout_sec=settings.heartbeat_timeout_sec,
+            heartbeat_check_interval_sec=settings.heartbeat_check_interval_sec,
+        ),
+        repo=repo,
+    )
+    gatekeeper.start()
+
+    http_server = start_http_server(settings, repo, gatekeeper)
+    logger.info(
+        "Gateway gatekeeper started (gateway_id=%s, sqlite=%s, heartbeat_timeout=%ss)",
+        settings.gateway_id,
+        settings.sqlite_db_path,
+        settings.heartbeat_timeout_sec,
+    )
+
     stop_event = threading.Event()
 
     def handle_signal(signum: int, _frame: object) -> None:
-        logger.info("Received signal %s; shutting down gateway placeholder", signum)
+        logger.info("Received signal %s; shutting down gateway", signum)
         stop_event.set()
 
     signal.signal(signal.SIGTERM, handle_signal)
@@ -170,20 +234,22 @@ def main() -> int:
         while not stop_event.is_set():
             mqtt_ok = check_tcp_endpoint(settings.mqtt_host, settings.mqtt_port)
             influx_ok = check_tcp_endpoint(influx_host, influx_port)
+            counts = repo.get_counts()
             logger.info(
-                "Heartbeat: mosquitto(%s:%s)=%s, influxdb(%s:%s)=%s",
-                settings.mqtt_host,
-                settings.mqtt_port,
+                "Heartbeat: mosquitto=%s (client=%s), influxdb=%s, auth_devices=%s, online=%s, denied=%s",
                 "reachable" if mqtt_ok else "unreachable",
-                influx_host,
-                influx_port,
+                "connected" if gatekeeper.is_connected else "disconnected",
                 "reachable" if influx_ok else "unreachable",
+                counts["authenticated_devices"],
+                counts["online_devices"],
+                counts["denied_devices"],
             )
             stop_event.wait(settings.heartbeat_interval_sec)
     finally:
-        health_server.shutdown()
-        health_server.server_close()
-        logger.info("Gateway placeholder stopped cleanly")
+        gatekeeper.stop()
+        http_server.shutdown()
+        http_server.server_close()
+        logger.info("Gateway stopped cleanly")
 
     return 0
 

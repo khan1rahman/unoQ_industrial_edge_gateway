@@ -87,6 +87,10 @@ unoQ_docker/mosquitto/log/*
 unoQ_docker/mosquitto/unoq_mosquitto_certs/*
 !unoQ_docker/mosquitto/unoq_mosquitto_certs/.gitkeep
 
+!unoQ_docker/mosquitto/dynsec/
+unoQ_docker/mosquitto/dynsec/*
+!unoQ_docker/mosquitto/dynsec/.gitkeep
+
 !unoQ_docker/influxdb/data/
 unoQ_docker/influxdb/data/*
 !unoQ_docker/influxdb/data/.gitkeep

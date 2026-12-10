@@ -5,13 +5,13 @@
 **Deployment branch:** `develop`  
 **UNO Q LAN address:** `192.168.68.129`
 
-> **IMPORTANT — DEVELOPMENT-ONLY LAN + MOSQUITTO TLS DEPLOYMENT:**  
-> This Stage 1 LAN deployment exposes services to devices on the **trusted local LAN (`192.168.68.129`)**:
-> - **Mosquitto TLS (Server-Only Auth):** Mosquitto listens on `192.168.68.129:8883` via `unoQ_docker/mosquitto/config/tls01.conf` with certificates mounted at `/mosquitto/unoq_mosquitto_certs` (`require_certificate false`). ESP32 devices authenticate the broker using `ca.crt`; mutual TLS and MQTT username/password + ACLs will be added in the next security stage. Plaintext `1883` remains restricted to loopback (`127.0.0.1:11883`) and internal Docker DNS (`mosquitto:1883`).
-> - **Node-RED & Dozzle:** Both UIs have **no application login** during this phase (`192.168.68.129:1880` and `192.168.68.129:8080`).
-> - **Dozzle Docker Socket Exposure:** Dozzle mounts `/var/run/docker.sock:ro` to stream container logs; even `:ro` grants visibility into Docker metadata, container logs, and container environment variables (including `.env`-injected credentials).
+> **IMPORTANT — UNO Q LAN + MOSQUITTO TLS + DYNAMIC SECURITY GATEKEEPER:**  
+> This deployment exposes services on the **trusted local LAN (`192.168.68.129`)**:
+> - **Mosquitto TLS & Dynamic Security:** Mosquitto enforces `allow_anonymous false` with `mosquitto_dynamic_security.so` and listens on `192.168.68.129:8883` (`tls01.conf`, `/mosquitto/unoq_mosquitto_certs`, `require_certificate false`). Unprovisioned sensor devices connect as `esp32_device_sensor` (restricted exclusively to `unoq_gateway/request/onboarding/` and `unoq_gateway/status/onboarding`).
+> - **Python Gatekeeper (`unoq_gateway`):** Validates onboarding requests (`device_id`, `device_type`, `payload_schema`, `mac_id`, `factory_token`) against SQLite (`device_id_rules`, `payload_schemas`), records authenticated devices in `authenticated_devices` (and denied MACs in `denied_devices`, blocking them in Dynamic Security), provisions scoped per-device MQTT credentials/topics, monitors the 60s heartbeat watchdog + LWT, and forwards schema-validated sensor telemetry to `unoq_gateway/validated/<device_id>/telemetry` for Node-RED → InfluxDB.
+> - **Node-RED & Dozzle:** Both UIs have **no application login** during this phase (`192.168.68.129:1880` and `192.168.68.129:8080`). Node-RED/Dozzle authentication and Apache reverse-proxy TLS **must** be added before untrusted-network use.
 > - **InfluxDB Authentication:** InfluxDB 2.x retains its initialized admin username, password, and API token (`192.168.68.129:8086`).
-> - **Network Boundary:** **Never** expose this stack to the public Internet, untrusted networks, or router port forwarding. MQTT username/password + ACLs and Node-RED/Dozzle authentication **must** be implemented prior to production or untrusted-network access.
+> - **Network Boundary:** **Never** expose this stack to the public Internet, untrusted networks, or router port forwarding.
 
 ---
 
@@ -43,26 +43,29 @@
 
 ---
 
-## 2. ESP32 MQTT TLS Configuration (Server Authentication Only)
+## 2. ESP32 MQTT TLS & Onboarding Configuration (Sensor Device)
 
-`deploy_unoq.sh` automatically generates a local CA (`ca.crt` + `unoQ_docker/mosquitto/ca_private/ca.key`) and a Mosquitto server certificate (`server.crt` + `server.key`) with SANs for `192.168.68.129`, `127.0.0.1`, `mosquitto`, and `localhost`. Existing certificates are preserved across updates.
+`deploy_unoq.sh` generates:
+- Local Mosquitto CA (`unoQ_docker/mosquitto/unoq_mosquitto_certs/ca.crt`) and SAN server cert (`192.168.68.129`, `127.0.0.1`, `mosquitto`, `localhost`).
+- `secrets/esp32_onboarding.env` (`0600`, excluded from Git) containing `MQTT_ONBOARDING_USERNAME=esp32_device_sensor`, `MQTT_ONBOARDING_PASSWORD`, and `FACTORY_ONBOARDING_TOKEN`.
+- `unoQ_docker/mosquitto/dynsec/dynamic-security.json` (`0600`, `1883:1883`, excluded from Git).
 
-Configure ESP32 field devices on the trusted UNO Q LAN (`192.168.68.x`) with:
-- **Broker Host:** `192.168.68.129`
-- **Broker Port:** `8883` (MQTTS over TLS)
-- **TLS Mode:** Server authentication only (`WiFiClientSecure.setCACert(...)`; no client certificate / mutual TLS)
-- **CA Certificate Path on UNO Q:** `unoQ_docker/mosquitto/unoq_mosquitto_certs/ca.crt` (mounted inside `unoq_mosquitto` at `/mosquitto/unoq_mosquitto_certs/ca.crt`)
-
-Retrieve the public `ca.crt` from UNO Q to embed in ESP32 firmware:
+Retrieve the public `ca.crt` and onboarding secrets over SSH on UNO Q:
 ```bash
 cat /home/arduino/unoq_edge_gateway/unoQ_docker/mosquitto/unoq_mosquitto_certs/ca.crt
+cat /home/arduino/unoq_edge_gateway/secrets/esp32_onboarding.env
 ```
 
-Quick TLS smoke test from another trusted LAN machine (using a copy of `ca.crt`):
-```bash
-mosquitto_sub -h 192.168.68.129 -p 8883 --cafile ca.crt -t 'gateway01/#' -v
-mosquitto_pub -h 192.168.68.129 -p 8883 --cafile ca.crt -t 'gateway01/esp32_devices_mqtt_device/telemetry' -m '{"status":"tls_test"}'
-```
+Onboarding & operational topic contract (`unoq_gateway`):
+- **Onboarding request (device publishes):** `unoq_gateway/request/onboarding/`
+  `{"device_id":"sensor_<mac>","device_type":"sensor","payload_schema":"sensor_v1","mac_id":"<mac>","factory_token":"<token>"}`
+- **Onboarding status (device subscribes):** `unoq_gateway/status/onboarding` (returns per-device MQTT credentials + assigned `heartbeat`, `status`, `uplink`, `downlink` topics to persist in EEPROM/NVS)
+- **Operational topics (defaults `zone01/subzone01/default`):**
+  - Heartbeat: `unoq_gateway/<zone>/<subzone>/<location>/heartbeat/<device_type>/<device_id>`
+  - Status / LWT: `unoq_gateway/<zone>/<subzone>/<location>/status/<device_type>/<device_id>`
+  - Uplink (telemetry): `unoq_gateway/<zone>/<subzone>/<location>/telemetry/<device_type>/<device_id>`
+  - Downlink (cmd): `unoq_gateway/<zone>/<subzone>/<location>/cmd/<device_type>/<device_id>`
+- **Validated Gatekeeper Output (Node-RED → InfluxDB):** `unoq_gateway/validated/<device_id>/telemetry`
 
 ---
 

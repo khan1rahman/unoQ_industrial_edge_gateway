@@ -19,6 +19,7 @@ secrets/
 credentials/
 certificates/
 unoQ_docker/mosquitto/ca_private/
+unoQ_docker/mosquitto/dynsec/
 unoQ_docker/mosquitto/unoq_mosquitto_certs/
 unoQ_docker/mosquitto/secrets/
 unoQ_docker/mosquitto/config/passwd*

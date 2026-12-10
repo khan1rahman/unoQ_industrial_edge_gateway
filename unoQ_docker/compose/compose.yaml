@@ -3,18 +3,12 @@
 # Target platform : Arduino UNO Q (Debian 13 ARM64)
 # Deployment root : /home/arduino/unoq_edge_gateway
 #
-# Development-only Stage 1 stack:
-#   - Loopback-only host bindings (127.0.0.1)
-#   - InfluxDB 2.x initialized with generated credentials & token
-#   - Mosquitto, Node-RED, and Dozzle run without application-level auth
-#     during initial development (auth, ACLs, and TLS added in later security stage)
-#
 # Services:
-#   - mosquitto : Local MQTT broker for field devices and internal messaging
+#   - mosquitto : Local MQTT/MQTTS broker (TLS 8883 + Dynamic Security ACLs)
 #   - influxdb  : InfluxDB 2.x time-series storage for telemetry
-#   - node_red  : Local flow automation and prototyping UI
+#   - node_red  : Local flow automation and InfluxDB ingestion
 #   - dozzle    : Lightweight read-only container log monitor
-#   - gateway   : Python edge gateway application placeholder
+#   - gateway   : Python edge gateway (onboarding, schema validation, heartbeat watchdog)
 
 x-logging: &default-logging
   driver: json-file
@@ -34,14 +28,22 @@ services:
     ports:
       - "${MOSQUITTO_HOST_BIND:-127.0.0.1}:${MOSQUITTO_HOST_PORT:-11883}:1883"
       - "${MOSQUITTO_TLS_HOST_BIND:-127.0.0.1}:${MOSQUITTO_TLS_HOST_PORT:-18883}:8883"
+    environment:
+      MQTT_HEALTHCHECK_USERNAME: ${MQTT_HEALTHCHECK_USERNAME:?Set MQTT_HEALTHCHECK_USERNAME in .env}
+      MQTT_HEALTHCHECK_PASSWORD: ${MQTT_HEALTHCHECK_PASSWORD:?Set MQTT_HEALTHCHECK_PASSWORD in .env}
     volumes:
       - ../mosquitto/config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
       - ../mosquitto/config/tls01.conf:/mosquitto/config/conf.d/tls01.conf:ro
       - ../mosquitto/unoq_mosquitto_certs:/mosquitto/unoq_mosquitto_certs:ro
+      - ../mosquitto/dynsec:/mosquitto/dynsec
       - ../mosquitto/data:/mosquitto/data
       - ../mosquitto/log:/mosquitto/log
     healthcheck:
-      test: ["CMD-SHELL", "mosquitto_sub -h localhost -p 1883 -t '$$SYS/broker/uptime' -C 1 || exit 1"]
+      test:
+        [
+          "CMD-SHELL",
+          "mosquitto_sub -h 127.0.0.1 -p 1883 -u \"$$MQTT_HEALTHCHECK_USERNAME\" -P \"$$MQTT_HEALTHCHECK_PASSWORD\" -t '$$SYS/broker/uptime' -C 1 -W 3 >/dev/null || exit 1"
+        ]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -139,6 +141,9 @@ services:
     container_name: unoq_gateway
     init: true
     restart: unless-stopped
+    depends_on:
+      mosquitto:
+        condition: service_healthy
     security_opt:
       - no-new-privileges:true
     networks:
@@ -151,11 +156,18 @@ services:
       GATEWAY_ENV: ${GATEWAY_ENV:-development}
       GATEWAY_LOG_LEVEL: ${GATEWAY_LOG_LEVEL:-INFO}
       GATEWAY_HEARTBEAT_INTERVAL_SEC: ${GATEWAY_HEARTBEAT_INTERVAL_SEC:-30}
+      GATEWAY_HEARTBEAT_TIMEOUT_SEC: ${GATEWAY_HEARTBEAT_TIMEOUT_SEC:-60}
+      GATEWAY_DEFAULT_ZONE: ${GATEWAY_DEFAULT_ZONE:-zone01}
+      GATEWAY_DEFAULT_SUBZONE: ${GATEWAY_DEFAULT_SUBZONE:-subzone01}
+      GATEWAY_DEFAULT_LOCATION: ${GATEWAY_DEFAULT_LOCATION:-default}
       GATEWAY_CONFIG_PATH: /app/config/gateway.json
       GATEWAY_HEALTH_HOST: "0.0.0.0"
       GATEWAY_HEALTH_PORT: "8090"
       MQTT_BROKER_HOST: ${MQTT_BROKER_HOST:-mosquitto}
       MQTT_BROKER_PORT: ${MQTT_BROKER_PORT:-1883}
+      MQTT_BROKER_USERNAME: ${MQTT_GATEWAY_USERNAME:?Set MQTT_GATEWAY_USERNAME in .env}
+      MQTT_BROKER_PASSWORD: ${MQTT_GATEWAY_PASSWORD:?Set MQTT_GATEWAY_PASSWORD in .env}
+      FACTORY_ONBOARDING_TOKEN: ${FACTORY_ONBOARDING_TOKEN:?Set FACTORY_ONBOARDING_TOKEN in .env}
       INFLUXDB_URL: ${INFLUXDB_URL:-http://influxdb:8086}
       INFLUXDB_ORG: ${INFLUXDB_INIT_ORG:-unoq_edge}
       INFLUXDB_BUCKET: ${INFLUXDB_INIT_BUCKET:-telemetry_raw}

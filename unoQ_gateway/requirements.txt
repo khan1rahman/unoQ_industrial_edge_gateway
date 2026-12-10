@@ -1,3 +1,2 @@
-# Placeholder gateway runtime uses Python standard library only.
-# Protocol adapters and client libraries (e.g., paho-mqtt, influxdb-client)
-# will be added in subsequent implementation stages.
+# UNO Q Edge Gateway runtime dependencies
+paho-mqtt==2.1.0

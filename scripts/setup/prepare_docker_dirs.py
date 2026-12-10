@@ -47,6 +47,14 @@ PERSISTENT_DIRS: tuple[PersistentDirSpec, ...] = (
         owner_note="eclipse-mosquitto:2.0.22 (mosquitto:mosquitto, TLS certs)",
     ),
     PersistentDirSpec(
+        relative_path="unoQ_docker/mosquitto/dynsec",
+        container_mount="/mosquitto/dynsec",
+        service="mosquitto",
+        uid=1883,
+        gid=1883,
+        owner_note="eclipse-mosquitto:2.0.22 (mosquitto:mosquitto, Dynamic Security)",
+    ),
+    PersistentDirSpec(
         relative_path="unoQ_docker/influxdb/data",
         container_mount="/var/lib/influxdb2",
         service="influxdb",

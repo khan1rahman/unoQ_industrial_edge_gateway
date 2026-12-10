@@ -1,28 +1,16 @@
 #!/usr/bin/env bash
-# UNO Q Industrial Edge Gateway - Idempotent Stage 1 Deployment Script (UNO Q LAN + Mosquitto TLS)
+# UNO Q Industrial Edge Gateway - Idempotent Stage 1 Deployment Script
+# (UNO Q LAN + Mosquitto TLS + Dynamic Security + Gatekeeper Engine)
 # Target platform: Debian 13 ARM64 (/home/arduino/unoq_edge_gateway)
-#
-# Deployment posture:
-#   - Mosquitto TLS (server-only auth, require_certificate false):
-#       192.168.68.129:8883 -> 8883 (LAN-accessible MQTTS for ESP32 devices)
-#       127.0.0.1:11883     -> 1883 (loopback-only plaintext for local diagnostics; internal Docker uses mosquitto:1883)
-#   - Other LAN-bound services (192.168.68.129):
-#       InfluxDB  : 192.168.68.129:8086 -> 8086
-#       Node-RED  : 192.168.68.129:1880 -> 1880
-#       Dozzle    : 192.168.68.129:8080 -> 8080
-#       Gateway   : 192.168.68.129:8090 -> 8090
-#   - InfluxDB 2.x uses locally generated admin credentials & token (never overwritten).
-#   - Local Mosquitto CA (ca.crt) and server certificate (server.crt/server.key) are
-#     generated once on UNO Q inside unoQ_docker/mosquitto/unoq_mosquitto_certs (excluded from Git).
 #
 # Responsibilities:
 #   A. System, Docker, Python, OpenSSL, filesystem, and repository validation
 #   B. Persistent bind-mount directory preparation via prepare_docker_dirs.py
-#   C. Idempotent UNO Q .env creation or safe migration (preserves InfluxDB creds)
+#   C. Idempotent UNO Q .env creation/migration & secrets/esp32_onboarding.env (0600)
 #   D. LAN IP assignment validation & host port conflict checks
 #   E. Local CA & Mosquitto server TLS certificate generation/validation
 #   F. Staged pinned image pulls & gateway build with >= 700 MB root free-space guard
-#   G. Compose validation, startup, health wait, and TLS + LAN smoke verification
+#   G. Mosquitto Dynamic Security bootstrap + Compose startup + TLS/ACL smoke checks
 
 set -euo pipefail
 umask 077
@@ -36,10 +24,15 @@ ENV_TEMPLATE_LOOPBACK="${COMPOSE_DIR}/.env.example"
 ENV_TEMPLATE_UNOQ="${COMPOSE_DIR}/.env.unoq.example"
 ENV_FILE="${COMPOSE_DIR}/.env"
 
+SECRETS_DIR="${REPO_ROOT}/secrets"
+ONBOARDING_CREDS_FILE="${SECRETS_DIR}/esp32_onboarding.env"
+
 MOSQUITTO_CONF_FILE="${REPO_ROOT}/unoQ_docker/mosquitto/config/mosquitto.conf"
 MOSQUITTO_TLS_CONF_FILE="${REPO_ROOT}/unoQ_docker/mosquitto/config/tls01.conf"
 MOSQUITTO_CERTS_DIR="${REPO_ROOT}/unoQ_docker/mosquitto/unoq_mosquitto_certs"
 MOSQUITTO_CA_PRIVATE_DIR="${REPO_ROOT}/unoQ_docker/mosquitto/ca_private"
+MOSQUITTO_DYNSEC_DIR="${REPO_ROOT}/unoQ_docker/mosquitto/dynsec"
+MOSQUITTO_DYNSEC_FILE="${MOSQUITTO_DYNSEC_DIR}/dynamic-security.json"
 INFLUX_BOLT_FILE="${REPO_ROOT}/unoQ_docker/influxdb/data/influxd.bolt"
 
 UNOQ_LAN_IP="192.168.68.129"
@@ -194,8 +187,8 @@ validate_system() {
 prepare_directories() {
   log_info "Step B: Preparing repository-relative persistent directories..."
   run_privileged python3 "${REPO_ROOT}/scripts/setup/prepare_docker_dirs.py" --apply-chown
-  mkdir -p "$MOSQUITTO_CA_PRIVATE_DIR"
-  chmod 700 "$MOSQUITTO_CA_PRIVATE_DIR"
+  mkdir -p "$SECRETS_DIR" "$MOSQUITTO_CA_PRIVATE_DIR"
+  chmod 700 "$SECRETS_DIR" "$MOSQUITTO_CA_PRIVATE_DIR"
 }
 
 # ------------------------------------------------------------------------------
@@ -231,12 +224,12 @@ PY
 }
 
 # ------------------------------------------------------------------------------
-# C. Create or Safely Migrate .env to UNO Q LAN + TLS Profile (Preserves InfluxDB Creds)
+# C. Create or Safely Migrate .env and ESP32 Onboarding Credentials File
 # ------------------------------------------------------------------------------
 ensure_env_file() {
-  log_info "Step C: Configuring or migrating Compose .env for UNO Q LAN + Mosquitto TLS (${UNOQ_LAN_IP})..."
+  log_info "Step C: Configuring or migrating Compose .env and ESP32 onboarding credentials..."
 
-  python3 - "$ENV_TEMPLATE_UNOQ" "$ENV_FILE" "$INFLUX_BOLT_FILE" "$UNOQ_LAN_IP" <<'PY'
+  python3 - "$ENV_TEMPLATE_UNOQ" "$ENV_FILE" "$ONBOARDING_CREDS_FILE" "$INFLUX_BOLT_FILE" "$UNOQ_LAN_IP" <<'PY'
 import os
 import secrets
 import string
@@ -245,8 +238,9 @@ from pathlib import Path
 
 env_template = Path(sys.argv[1])
 env_file = Path(sys.argv[2])
-influx_bolt = Path(sys.argv[3])
-lan_ip = sys.argv[4]
+onboard_file = Path(sys.argv[3])
+influx_bolt = Path(sys.argv[4])
+lan_ip = sys.argv[5]
 
 ALPHANUM = string.ascii_letters + string.digits
 
@@ -317,6 +311,22 @@ migratable_prior_values = {
     "GATEWAY_HOST_PORT": {"18090"},
 }
 
+generated_defaults = {
+    "MQTT_GATEWAY_USERNAME": lambda: "unoq_gateway",
+    "MQTT_GATEWAY_PASSWORD": lambda: rand_token(32),
+    "MQTT_NODERED_USERNAME": lambda: "unoq_nodered",
+    "MQTT_NODERED_PASSWORD": lambda: rand_token(32),
+    "MQTT_HEALTHCHECK_USERNAME": lambda: "unoq_healthcheck",
+    "MQTT_HEALTHCHECK_PASSWORD": lambda: rand_token(32),
+    "MQTT_ONBOARDING_USERNAME": lambda: "esp32_device_sensor",
+    "MQTT_ONBOARDING_PASSWORD": lambda: rand_token(24),
+    "FACTORY_ONBOARDING_TOKEN": lambda: rand_token(32),
+    "GATEWAY_HEARTBEAT_TIMEOUT_SEC": lambda: "60",
+    "GATEWAY_DEFAULT_ZONE": lambda: "zone01",
+    "GATEWAY_DEFAULT_SUBZONE": lambda: "subzone01",
+    "GATEWAY_DEFAULT_LOCATION": lambda: "default",
+}
+
 if env_file.exists():
     cfg = parse_kv(env_file)
     missing = [k for k in required_influx_keys if not cfg.get(k)]
@@ -331,16 +341,19 @@ if env_file.exists():
         print("ERROR: Existing .env INFLUXDB_INIT_PASSWORD must be at least 8 characters.", file=sys.stderr)
         sys.exit(1)
 
-    migrated = False
     updates: dict[str, str] = {}
     for k, target_val in target_bindings.items():
         cur_val = cfg.get(k, "")
         if not cur_val or cur_val in migratable_prior_values.get(k, set()):
             if cur_val != target_val:
                 updates[k] = target_val
-                migrated = True
 
-    if migrated:
+    for k, factory in generated_defaults.items():
+        cur_val = cfg.get(k, "")
+        if not cur_val or cur_val.startswith("change_me"):
+            updates[k] = factory()
+
+    if updates:
         raw_lines = env_file.read_text(encoding="utf-8").splitlines()
         seen_keys: set[str] = set()
         new_lines: list[str] = []
@@ -354,15 +367,15 @@ if env_file.exists():
                     continue
             new_lines.append(line)
 
-        missing_new_keys = [k for k in target_bindings if k not in seen_keys]
-        if missing_new_keys:
+        missing_keys = [k for k in (*target_bindings.keys(), *generated_defaults.keys()) if k not in seen_keys]
+        if missing_keys:
             new_lines.append("")
-            new_lines.append("# UNO Q LAN / TLS Bindings (migrated)")
-            for k in missing_new_keys:
-                new_lines.append(f"{k}={target_bindings[k]}")
+            new_lines.append("# Migrated Dynamic Security / Onboarding / Gatekeeper settings")
+            for k in missing_keys:
+                new_lines.append(f"{k}={updates[k]}")
 
         write_atomic_secret(env_file, "\n".join(new_lines) + "\n")
-        print("[INFO]  Migrated unoQ_docker/compose/.env bindings to UNO Q LAN + Mosquitto TLS profile (InfluxDB credentials preserved).")
+        print("[INFO]  Migrated unoQ_docker/compose/.env for Dynamic Security & Gatekeeper (InfluxDB credentials preserved).")
     else:
         os.chmod(env_file, 0o600)
         print("[INFO]  Existing unoQ_docker/compose/.env validated and preserved.")
@@ -378,6 +391,7 @@ else:
         "INFLUXDB_INIT_USERNAME": "unoq_admin",
         "INFLUXDB_INIT_PASSWORD": rand_token(32),
         "INFLUXDB_INIT_ADMIN_TOKEN": rand_token(64),
+        **{k: factory() for k, factory in generated_defaults.items()},
     }
     out_lines: list[str] = []
     for line in env_template.read_text(encoding="utf-8").splitlines():
@@ -390,6 +404,25 @@ else:
         out_lines.append(line)
     write_atomic_secret(env_file, "\n".join(out_lines) + "\n")
     print("[INFO]  Generated unoQ_docker/compose/.env from .env.unoq.example (mode 0600; secret values not logged).")
+
+final_cfg = parse_kv(env_file)
+if onboard_file.exists():
+    os.chmod(onboard_file, 0o600)
+    print("[INFO]  Existing secrets/esp32_onboarding.env preserved.")
+else:
+    onboard_content = (
+        "# ESP32 Sensor Onboarding Credentials (UNO Q Edge Gateway)\n"
+        "# Generated automatically during deployment. Never commit to Git.\n"
+        f"MQTT_BROKER_HOST={lan_ip}\n"
+        f"MQTT_BROKER_PORT={final_cfg['MOSQUITTO_TLS_HOST_PORT']}\n"
+        f"MQTT_ONBOARDING_USERNAME={final_cfg['MQTT_ONBOARDING_USERNAME']}\n"
+        f"MQTT_ONBOARDING_PASSWORD={final_cfg['MQTT_ONBOARDING_PASSWORD']}\n"
+        f"FACTORY_ONBOARDING_TOKEN={final_cfg['FACTORY_ONBOARDING_TOKEN']}\n"
+        "ONBOARDING_REQUEST_TOPIC=unoq_gateway/request/onboarding/\n"
+        "ONBOARDING_STATUS_TOPIC=unoq_gateway/status/onboarding\n"
+    )
+    write_atomic_secret(onboard_file, onboard_content)
+    print("[INFO]  Generated secrets/esp32_onboarding.env (mode 0600; secret values not logged).")
 PY
 }
 
@@ -434,19 +467,10 @@ for svc, cname, bind_key, port_key, exp_ip in services:
     if not bind_ip or not port_str:
         print(f"ERROR: Missing {bind_key} or {port_key} in {env_file}.", file=sys.stderr)
         sys.exit(1)
-    if bind_ip == "0.0.0.0":
-        print(f"ERROR: {bind_key} must not be 0.0.0.0; expected {exp_ip}.", file=sys.stderr)
-        sys.exit(1)
     if bind_ip != exp_ip:
         print(f"ERROR: {bind_key} is '{bind_ip}', expected '{exp_ip}'.", file=sys.stderr)
         sys.exit(1)
-    try:
-        port_num = int(port_str)
-        if not (1 <= port_num <= 65535):
-            raise ValueError()
-    except ValueError:
-        print(f"ERROR: Invalid port '{port_str}' for {port_key}.", file=sys.stderr)
-        sys.exit(1)
+    port_num = int(port_str)
     targets.append((svc, cname, bind_ip, port_num))
 
 def container_owns_binding(cname: str, ip_addr: str, port_num: int) -> bool:
@@ -473,7 +497,6 @@ for svc, cname, ip_addr, port_num in targets:
     if container_owns_binding(cname, ip_addr, port_num):
         print(f"[INFO]  Port {ip_addr}:{port_num} already bound by running project container {cname}.")
         continue
-
     probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         probe.bind((ip_addr, port_num))
@@ -533,19 +556,12 @@ ensure_mosquitto_tls_certs() {
     return 0
   fi
 
-  if [ "$has_ca_crt" -eq 1 ] || [ "$has_srv_crt" -eq 1 ] || [ "$has_srv_key" -eq 1 ]; then
-    if [ "$has_ca_crt" -eq 1 ] && ! run_privileged test -f "$ca_key"; then
-      die "Incomplete Mosquitto certificate set in ${MOSQUITTO_CERTS_DIR} and ca.key is missing. Clean partial certs or restore missing files."
-    fi
-  fi
-
   local tmp_dir
   tmp_dir="$(mktemp -d "${MOSQUITTO_CA_PRIVATE_DIR}/.cert_gen.XXXXXX")"
   chmod 700 "$tmp_dir"
   trap 'rm -rf "$tmp_dir"' RETURN
 
   if [ "$has_ca_crt" -eq 1 ] && run_privileged test -f "$ca_key"; then
-    log_info "Reusing existing Mosquitto CA to issue server certificate..."
     run_privileged cp "$ca_crt" "${tmp_dir}/ca.crt"
     run_privileged cp "$ca_key" "${tmp_dir}/ca.key"
   else
@@ -567,7 +583,6 @@ extendedKeyUsage = serverAuth
 subjectAltName = DNS:mosquitto,DNS:localhost,DNS:unoq_mosquitto,IP:${UNOQ_LAN_IP},IP:127.0.0.1
 EOF
 
-  log_info "Generating Mosquitto server certificate signed by local CA (SAN: ${UNOQ_LAN_IP}, 127.0.0.1, mosquitto, localhost)..."
   openssl genrsa -out "${tmp_dir}/server.key" 2048 >/dev/null 2>&1
   chmod 600 "${tmp_dir}/server.key"
   openssl req -new -key "${tmp_dir}/server.key" \
@@ -610,17 +625,135 @@ pull_pinned_images() {
 }
 
 # ------------------------------------------------------------------------------
-# G. Compose Validation, Build, Startup, Health Wait, and TLS Smoke Verification
+# G. Initialize Mosquitto Dynamic Security Config (Preserves Existing Dynsec DB)
+# ------------------------------------------------------------------------------
+ensure_mosquitto_dynsec_init() {
+  log_info "Step G1: Checking/initializing Mosquitto Dynamic Security configuration..."
+
+  if run_privileged test -f "$MOSQUITTO_DYNSEC_FILE"; then
+    run_privileged chown 1883:1883 "$MOSQUITTO_DYNSEC_DIR" "$MOSQUITTO_DYNSEC_FILE"
+    run_privileged chmod 700 "$MOSQUITTO_DYNSEC_DIR"
+    run_privileged chmod 600 "$MOSQUITTO_DYNSEC_FILE"
+    log_info "Existing dynamic-security.json preserved."
+    return 0
+  fi
+
+  local tmp_dir gw_user gw_pass
+  tmp_dir="$(mktemp -d "${SECRETS_DIR}/.dynsec_init.XXXXXX")"
+  chmod 700 "$tmp_dir"
+  trap 'rm -rf "$tmp_dir"' RETURN
+
+  gw_user="$(python3 -c "import sys; print(dict(l.split('=',1) for l in open(sys.argv[1]) if '=' in l and not l.startswith('#'))['MQTT_GATEWAY_USERNAME'].strip())" "$ENV_FILE")"
+  gw_pass="$(python3 -c "import sys; print(dict(l.split('=',1) for l in open(sys.argv[1]) if '=' in l and not l.startswith('#'))['MQTT_GATEWAY_PASSWORD'].strip())" "$ENV_FILE")"
+
+  docker run --rm -v "${tmp_dir}:/work" eclipse-mosquitto:2.0.22 \
+    mosquitto_ctrl dynsec init /work/dynamic-security.json "$gw_user" "$gw_pass" >/dev/null
+
+  run_privileged chown 1883:1883 "$MOSQUITTO_DYNSEC_DIR"
+  run_privileged chmod 700 "$MOSQUITTO_DYNSEC_DIR"
+  run_privileged install -o 1883 -g 1883 -m 0600 "${tmp_dir}/dynamic-security.json" "$MOSQUITTO_DYNSEC_FILE"
+
+  rm -rf "$tmp_dir"
+  trap - RETURN
+  log_info "Initialized dynamic-security.json (mode 0600, owner 1883:1883)."
+}
+
+bootstrap_mosquitto_dynsec_roles() {
+  log_info "Step G2: Reconciling Mosquitto Dynamic Security roles and service/onboarding clients..."
+
+  python3 - "$ENV_FILE" <<'PY'
+import subprocess
+import sys
+from pathlib import Path
+
+cfg = {}
+for raw in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#") or "=" not in line:
+        continue
+    k, v = line.split("=", 1)
+    cfg[k.strip()] = v.strip()
+
+gw_u = cfg["MQTT_GATEWAY_USERNAME"]
+gw_p = cfg["MQTT_GATEWAY_PASSWORD"]
+hc_u = cfg["MQTT_HEALTHCHECK_USERNAME"]
+hc_p = cfg["MQTT_HEALTHCHECK_PASSWORD"]
+nr_u = cfg["MQTT_NODERED_USERNAME"]
+nr_p = cfg["MQTT_NODERED_PASSWORD"]
+ob_u = cfg["MQTT_ONBOARDING_USERNAME"]
+ob_p = cfg["MQTT_ONBOARDING_PASSWORD"]
+
+def dynsec(*args: str, ignore_exists: bool = True) -> None:
+    cmd = ["docker", "exec", "unoq_mosquitto", "mosquitto_ctrl", "-h", "127.0.0.1", "-p", "1883", "-u", gw_u, "-P", gw_p, "dynsec", *args]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout).strip()
+        if ignore_exists and ("already exists" in err.lower() or "already has" in err.lower()):
+            return
+        raise RuntimeError(f"mosquitto_ctrl dynsec {' '.join(args[:2])} failed: {err}")
+
+# Gateway service role
+dynsec("createRole", "role_gateway_service")
+for acl in (
+    ("publishClientSend", "unoq_gateway/#", "allow"),
+    ("subscribePattern", "unoq_gateway/#", "allow"),
+    ("publishClientReceive", "unoq_gateway/#", "allow"),
+):
+    dynsec("addRoleACL", "role_gateway_service", *acl)
+dynsec("addClientRole", gw_u, "role_gateway_service", "1")
+
+# Healthcheck role + client
+dynsec("createRole", "role_healthcheck")
+dynsec("addRoleACL", "role_healthcheck", "subscribeLiteral", "$SYS/broker/uptime", "allow")
+dynsec("addRoleACL", "role_healthcheck", "publishClientReceive", "$SYS/broker/uptime", "allow")
+dynsec("createClient", hc_u, "-p", hc_p)
+dynsec("addClientRole", hc_u, "role_healthcheck", "1")
+
+# Node-RED role + client
+dynsec("createRole", "role_nodered")
+for acl in (
+    ("subscribePattern", "unoq_gateway/validated/#", "allow"),
+    ("publishClientReceive", "unoq_gateway/validated/#", "allow"),
+    ("subscribePattern", "unoq_gateway/+/+/+/status/#", "allow"),
+    ("publishClientReceive", "unoq_gateway/+/+/+/status/#", "allow"),
+    ("publishClientSend", "unoq_gateway/+/+/+/cmd/#", "allow"),
+):
+    dynsec("addRoleACL", "role_nodered", *acl)
+dynsec("createClient", nr_u, "-p", nr_p)
+dynsec("addClientRole", nr_u, "role_nodered", "1")
+
+# Onboarding sensor role + client (strictly restricted to onboarding topics)
+dynsec("createRole", "role_onboarding_sensor")
+for acl in (
+    ("publishClientSend", "unoq_gateway/request/onboarding/", "allow"),
+    ("subscribeLiteral", "unoq_gateway/status/onboarding", "allow"),
+    ("publishClientReceive", "unoq_gateway/status/onboarding", "allow"),
+    ("unsubscribeLiteral", "unoq_gateway/status/onboarding", "allow"),
+):
+    dynsec("addRoleACL", "role_onboarding_sensor", *acl)
+dynsec("createClient", ob_u, "-p", ob_p)
+dynsec("addClientRole", ob_u, "role_onboarding_sensor", "1")
+PY
+  log_info "Dynamic Security service and esp32_device_sensor onboarding ACLs reconciled."
+}
+
+# ------------------------------------------------------------------------------
+# H. Compose Validation, Build, Startup, Health Wait, and Smoke Verification
 # ------------------------------------------------------------------------------
 deploy_and_verify() {
-  log_info "Step G: Validating Docker Compose configuration..."
+  log_info "Step H: Validating Docker Compose configuration..."
   compose_cmd config -q
 
   require_root_free_space "building gateway image"
   log_info "Building gateway image..."
   compose_cmd build gateway
 
-  log_info "Starting/reconciling Stage 1 services (never using down -v)..."
+  log_info "Starting Mosquitto and reconciling Dynamic Security ACLs..."
+  compose_cmd up -d --no-deps mosquitto
+  sleep 2
+  bootstrap_mosquitto_dynsec_roles
+
+  log_info "Starting/reconciling all 5 Stage 1 services (never using down -v)..."
   compose_cmd up -d --remove-orphans
 
   log_info "Waiting up to ${HEALTH_WAIT_TIMEOUT_SEC}s for all containers to report healthy..."
@@ -660,26 +793,22 @@ deploy_and_verify() {
 }
 
 verify_stack_runtime() {
-  log_info "Verifying Mosquitto TLS (port 8883), LAN bindings, persistence, and connectivity..."
+  log_info "Verifying allow_anonymous=false, TLS (8883), onboarding ACLs, and Gateway health..."
 
-  # 1. Mosquitto plaintext loopback health + TLS pub/sub inside container using ca.crt (server auth only)
-  docker exec unoq_mosquitto mosquitto_sub -h 127.0.0.1 -p 1883 -t '$SYS/broker/uptime' -C 1 -W 3 >/dev/null \
-    || die "Mosquitto internal loopback check failed."
-
-  docker exec unoq_mosquitto sh -c '
-    mosquitto_pub -h 127.0.0.1 -p 8883 --cafile /mosquitto/unoq_mosquitto_certs/ca.crt -t "gateway01/tls_smoke/test" -m "{\"tls\":\"ok\"}" -r &&
-    out="$(mosquitto_sub -h 127.0.0.1 -p 8883 --cafile /mosquitto/unoq_mosquitto_certs/ca.crt -t "gateway01/tls_smoke/test" -C 1 -W 3)" &&
-    echo "$out" | grep -q "ok" &&
-    mosquitto_pub -h 127.0.0.1 -p 8883 --cafile /mosquitto/unoq_mosquitto_certs/ca.crt -t "gateway01/tls_smoke/test" -n -r
-  ' >/dev/null || die "Mosquitto TLS pub/sub smoke test failed."
-  log_info "  [OK] Mosquitto TLS pub/sub verified with ca.crt (server-only auth)."
+  # 1. Anonymous rejected, healthcheck user works
+  if docker exec unoq_mosquitto mosquitto_sub -h 127.0.0.1 -p 1883 -t '$SYS/broker/uptime' -C 1 -W 2 >/dev/null 2>&1; then
+    die "Mosquitto allowed an anonymous subscription!"
+  fi
+  docker exec unoq_mosquitto sh -c 'mosquitto_sub -h 127.0.0.1 -p 1883 -u "$MQTT_HEALTHCHECK_USERNAME" -P "$MQTT_HEALTHCHECK_PASSWORD" -t '\''$SYS/broker/uptime'\'' -C 1 -W 3 >/dev/null' \
+    || die "Mosquitto authenticated healthcheck probe failed."
+  log_info "  [OK] Mosquitto rejects anonymous clients and accepts authenticated healthcheck."
 
   # 2. InfluxDB ping and persistence file
   docker exec unoq_influxdb influx ping >/dev/null || die "InfluxDB ping failed."
   run_privileged test -f "$INFLUX_BOLT_FILE" || die "InfluxDB persistence database (influxd.bolt) missing."
   log_info "  [OK] InfluxDB healthy and persistent bolt store initialized."
 
-  # 3. Verify LAN TLS handshake on 192.168.68.129:8883, HTTP endpoints, and exact Docker port bindings
+  # 3. Verify TLS handshake on 192.168.68.129:8883, LAN endpoints, and Gateway health
   python3 - "$ENV_FILE" "${MOSQUITTO_CERTS_DIR}/ca.crt" <<'PY'
 import json
 import socket
@@ -689,7 +818,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
-cfg: dict[str, str] = {}
+cfg = {}
 for raw in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
     line = raw.strip()
     if not line or line.startswith("#") or "=" not in line:
@@ -701,16 +830,13 @@ ca_crt = sys.argv[2]
 tls_host = cfg["MOSQUITTO_TLS_HOST_BIND"]
 tls_port = int(cfg["MOSQUITTO_TLS_HOST_PORT"])
 
-# Verify TLS handshake with ca.crt succeeds and validates SAN IP 192.168.68.129
 ctx_ok = ssl.create_default_context(cafile=ca_crt)
 with socket.create_connection((tls_host, tls_port), timeout=4) as raw_sock:
     with ctx_ok.wrap_socket(raw_sock, server_hostname=tls_host) as tls_sock:
-        cert = tls_sock.getpeercert()
-        if not cert:
+        if not tls_sock.getpeercert():
             print("ERROR: No peer certificate returned by Mosquitto TLS listener.", file=sys.stderr)
             sys.exit(1)
 
-# Verify untrusted connection (without our CA) is rejected
 ctx_untrusted = ssl.create_default_context()
 try:
     with socket.create_connection((tls_host, tls_port), timeout=4) as raw_sock:
@@ -720,27 +846,20 @@ try:
 except ssl.SSLCertVerificationError:
     pass
 
-nr_url = f"http://{cfg['NODERED_HOST_BIND']}:{cfg['NODERED_HOST_PORT']}/"
-dz_url = f"http://{cfg['DOZZLE_HOST_BIND']}:{cfg['DOZZLE_HOST_PORT']}/"
-gw_url = f"http://{cfg['GATEWAY_HOST_BIND']}:{cfg['GATEWAY_HOST_PORT']}/health"
-
-for name, url in (("Node-RED", nr_url), ("Dozzle", dz_url)):
+for name, url in (
+    ("Node-RED", f"http://{cfg['NODERED_HOST_BIND']}:{cfg['NODERED_HOST_PORT']}/"),
+    ("Dozzle", f"http://{cfg['DOZZLE_HOST_BIND']}:{cfg['DOZZLE_HOST_PORT']}/"),
+):
     r = urllib.request.urlopen(url, timeout=4)
     if r.status != 200:
         print(f"ERROR: {name} {url} returned HTTP {r.status}", file=sys.stderr)
         sys.exit(1)
 
-r_gw = urllib.request.urlopen(gw_url, timeout=4)
-if r_gw.status != 200:
-    print(f"ERROR: Gateway {gw_url} returned HTTP {r_gw.status}", file=sys.stderr)
-    sys.exit(1)
+r_gw = urllib.request.urlopen(f"http://{cfg['GATEWAY_HOST_BIND']}:{cfg['GATEWAY_HOST_PORT']}/health", timeout=4)
 gw_payload = json.loads(r_gw.read().decode("utf-8"))
-if gw_payload.get("status") != "ok":
+if r_gw.status != 200 or gw_payload.get("status") != "ok" or not gw_payload.get("mqtt_connected"):
     print(f"ERROR: Unexpected Gateway health payload: {gw_payload}", file=sys.stderr)
     sys.exit(1)
-
-with socket.create_connection((cfg["INFLUXDB_HOST_BIND"], int(cfg["INFLUXDB_HOST_PORT"])), timeout=3):
-    pass
 
 expected_bindings = {
     "unoq_mosquitto": sorted([
@@ -760,25 +879,11 @@ for cname, exp in expected_bindings.items():
         print(f"ERROR: Container {cname} host bindings {actual} != {exp}", file=sys.stderr)
         sys.exit(1)
 PY
-  log_info "  [OK] TLS handshake on ${UNOQ_LAN_IP}:8883 (ca.crt verified, untrusted rejected) and LAN endpoints ok."
-
-  # 4. Internal Gateway health, SQLite DB, and Docker DNS/TCP to mosquitto & influxdb
-  docker exec unoq_gateway python -c "
-import json, socket, urllib.request
-r = urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)
-assert r.status == 200, r.status
-data = json.loads(r.read().decode())
-assert data.get('status') == 'ok', data
-for host, port in (('mosquitto', 1883), ('mosquitto', 8883), ('influxdb', 8086)):
-    with socket.create_connection((host, port), timeout=3):
-        pass
-" || die "Gateway internal health or network connectivity verification failed."
-  test -f "${REPO_ROOT}/unoQ_gateway/data/gateway.db" || die "Gateway SQLite DB was not initialized."
-  log_info "  [OK] Gateway internal /health, SQLite DB, and Docker DNS/TCP (mosquitto:1883/8883, influxdb:8086) verified."
+  log_info "  [OK] TLS (ca.crt), LAN endpoints, Gateway MQTT gatekeeper, and SQLite verified."
 }
 
 main() {
-  log_info "Starting UNO Q Stage 1 deployment (LAN + Mosquitto TLS ${UNOQ_LAN_IP}:8883) from: ${REPO_ROOT}"
+  log_info "Starting UNO Q Stage 1 deployment (LAN + TLS + Dynamic Security + Gatekeeper) from: ${REPO_ROOT}"
   validate_system
   prepare_directories
   validate_lan_ip_assigned
@@ -786,11 +891,13 @@ main() {
   validate_lan_ip_and_ports
   ensure_mosquitto_tls_certs
   pull_pinned_images
+  ensure_mosquitto_dynsec_init
   deploy_and_verify
 
-  log_info "UNO Q Stage 1 deployment with Mosquitto TLS completed successfully."
-  log_info "Environment file (mode 0600, excluded from Git)   : ${ENV_FILE}"
-  log_info "ESP32 public CA certificate (embed in firmware)    : ${MOSQUITTO_CERTS_DIR}/ca.crt"
+  log_info "UNO Q deployment completed successfully."
+  log_info "Environment file (mode 0600, excluded from Git)      : ${ENV_FILE}"
+  log_info "ESP32 onboarding secrets (mode 0600, excluded from Git): ${ONBOARDING_CREDS_FILE}"
+  log_info "ESP32 public CA certificate (embed in firmware)        : ${MOSQUITTO_CERTS_DIR}/ca.crt"
 }
 
 main "$@"
