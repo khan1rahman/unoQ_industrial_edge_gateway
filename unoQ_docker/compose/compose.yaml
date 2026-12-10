@@ -140,6 +140,8 @@ services:
       - no-new-privileges:true
     networks:
       - edge_internal
+    ports:
+      - "${GATEWAY_HOST_BIND:-127.0.0.1}:${GATEWAY_HOST_PORT:-18090}:8090"
     environment:
       TZ: ${TZ:-UTC}
       GATEWAY_ID: ${GATEWAY_ID:-unoq_gateway_01}
@@ -147,6 +149,7 @@ services:
       GATEWAY_LOG_LEVEL: ${GATEWAY_LOG_LEVEL:-INFO}
       GATEWAY_HEARTBEAT_INTERVAL_SEC: ${GATEWAY_HEARTBEAT_INTERVAL_SEC:-30}
       GATEWAY_CONFIG_PATH: /app/config/gateway.json
+      GATEWAY_HEALTH_HOST: "0.0.0.0"
       GATEWAY_HEALTH_PORT: "8090"
       MQTT_BROKER_HOST: ${MQTT_BROKER_HOST:-mosquitto}
       MQTT_BROKER_PORT: ${MQTT_BROKER_PORT:-1883}

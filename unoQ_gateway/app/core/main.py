@@ -24,6 +24,7 @@ class GatewaySettings:
     environment: str
     log_level: str
     heartbeat_interval_sec: int
+    health_host: str
     health_port: int
     mqtt_host: str
     mqtt_port: int
@@ -54,6 +55,7 @@ def load_settings() -> GatewaySettings:
             5,
             int(os.getenv("GATEWAY_HEARTBEAT_INTERVAL_SEC", file_cfg.get("heartbeat_interval_sec", 30))),
         ),
+        health_host=os.getenv("GATEWAY_HEALTH_HOST", "0.0.0.0"),
         health_port=int(os.getenv("GATEWAY_HEALTH_PORT", "8090")),
         mqtt_host=os.getenv("MQTT_BROKER_HOST", str(deps.get("mqtt_host", "mosquitto"))),
         mqtt_port=int(os.getenv("MQTT_BROKER_PORT", deps.get("mqtt_port", 1883))),
@@ -129,7 +131,7 @@ def start_health_server(settings: GatewaySettings) -> ThreadingHTTPServer:
             # Silence routine healthcheck access logs to preserve disk/log budget.
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", settings.health_port), HealthHandler)
+    server = ThreadingHTTPServer((settings.health_host, settings.health_port), HealthHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True, name="health-server")
     thread.start()
     return server

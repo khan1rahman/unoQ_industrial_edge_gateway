@@ -1,21 +1,62 @@
-# UNO Q Stage 1 Automated Deployment Guide (Development-Only)
+# UNO Q Stage 1 Automated Deployment Guide (Development-Only LAN Profile)
 
 **Target platform:** Arduino UNO Q (Qualcomm MPU, Debian 13 ARM64)  
 **Target checkout path:** `/home/arduino/unoq_edge_gateway`  
-**Deployment branch:** `develop`
+**Deployment branch:** `develop`  
+**UNO Q LAN address:** `192.168.68.129`
 
-> **IMPORTANT — DEVELOPMENT-ONLY CONFIGURATION:**  
-> This Stage 1 deployment is strictly for **initial local development** on the UNO Q host:
-> - All published host ports are bound **exclusively to loopback (`127.0.0.1`)** and must **never** be bound to `0.0.0.0` or the UNO Q Wi-Fi/LAN address in this phase.
-> - **InfluxDB 2.x** is initialized automatically with locally generated admin credentials and an API token in `unoQ_docker/compose/.env` (`0600`).
-> - **Mosquitto (`allow_anonymous true`), Node-RED, and Dozzle** run **without application-level authentication** during initial development to simplify local loopback prototyping (`mosquitto_pub`/`mosquitto_sub` require no `-u`/`-P` flags).
-> - **Planned Security Stage:** Application authentication (Mosquitto password auth, Node-RED `adminAuth`, Dozzle auth), Mosquitto topic ACLs, and TLS will be implemented in a dedicated later security stage prior to any LAN or external device exposure.
+> **IMPORTANT — DELIBERATELY UNAUTHENTICATED DEVELOPMENT DEPLOYMENT:**  
+> This Stage 1 LAN deployment exposes services to devices on the **trusted local LAN (`192.168.68.129`)** for initial connectivity and firmware integration testing:
+> - **Anonymous MQTT:** Mosquitto runs with `allow_anonymous true` on `192.168.68.129:1883`, allowing **any reachable LAN device** to publish and subscribe to any topic.
+> - **Node-RED & Dozzle:** Both UIs have **no application login** during this phase (`192.168.68.129:1880` and `192.168.68.129:8080`).
+> - **Dozzle Docker Socket Exposure:** Dozzle mounts `/var/run/docker.sock:ro` to stream container logs; even `:ro` grants visibility into Docker metadata, container logs, and container environment variables (including `.env`-injected credentials).
+> - **InfluxDB Authentication:** InfluxDB 2.x retains its initialized admin username, password, and API token (`192.168.68.129:8086`).
+> - **Network Boundary:** **Never** expose this stack to the public Internet, untrusted networks, or router port forwarding. Application authentication, Mosquitto ACLs, and TLS **must** be implemented in the later security stage prior to production or untrusted-network access.
 
 ---
 
-## 1. Initial Deployment Procedure
+## 1. Service Addresses by Environment
 
-On the Arduino UNO Q (via SSH or local terminal):
+### UNO Q LAN Service Addresses (`192.168.68.129`)
+
+| Service | LAN Address | Container Port | URL / Endpoint |
+|---|---|---:|---|
+| Mosquitto MQTT | `192.168.68.129:1883` | `1883` | `mqtt://192.168.68.129:1883` |
+| InfluxDB 2.x | `192.168.68.129:8086` | `8086` | `http://192.168.68.129:8086` |
+| Node-RED | `192.168.68.129:1880` | `1880` | `http://192.168.68.129:1880` |
+| Dozzle | `192.168.68.129:8080` | `8080` | `http://192.168.68.129:8080` |
+| Gateway Health | `192.168.68.129:8090` | `8090` | `http://192.168.68.129:8090/health` |
+
+### Windows Local Development Service Addresses (`127.0.0.1`)
+
+| Service | Windows Local Address | Container Port | URL / Endpoint |
+|---|---|---:|---|
+| Mosquitto MQTT | `127.0.0.1:11883` | `1883` | `mqtt://127.0.0.1:11883` |
+| InfluxDB 2.x | `127.0.0.1:18086` | `8086` | `http://127.0.0.1:18086` |
+| Node-RED | `127.0.0.1:11880` | `1880` | `http://127.0.0.1:11880` |
+| Dozzle | `127.0.0.1:18080` | `8080` | `http://127.0.0.1:18080` |
+| Gateway Health | `127.0.0.1:18090` | `8090` | `http://127.0.0.1:18090/health` |
+
+*(No Apache reverse proxy is used in this stage.)*
+
+---
+
+## 2. ESP32 MQTT Broker Configuration (Development-Only)
+
+Configure ESP32 field devices on the trusted UNO Q LAN (`192.168.68.x`) with:
+- **Broker Host:** `192.168.68.129`
+- **Broker Port:** `1883` (plain TCP; TLS deferred to security stage)
+- **Authentication:** Anonymous (`allow_anonymous true`; no username/password required during initial development)
+
+Quick connectivity test from another trusted LAN machine:
+```bash
+mosquitto_sub -h 192.168.68.129 -p 1883 -t 'gateway01/#' -v
+mosquitto_pub -h 192.168.68.129 -p 1883 -t 'gateway01/esp32_devices_mqtt_device/telemetry' -m '{"status":"test"}'
+```
+
+---
+
+## 3. Initial Deployment Procedure on UNO Q
 
 1. Clone the private Git repository on the `develop` branch:
    ```bash
@@ -25,23 +66,23 @@ On the Arduino UNO Q (via SSH or local terminal):
    ```bash
    cd /home/arduino/unoq_edge_gateway
    ```
-3. Run the automated deployment script:
+3. Confirm `192.168.68.129` is active on UNO Q and run the automated deployment script:
    ```bash
    bash scripts/deployment/deploy_unoq.sh
    ```
 
 What `deploy_unoq.sh` automates:
-- Validates Linux ARM64, Docker Engine, Docker Compose, user Docker access, Python 3, `/` and `$HOME` capacity, and repository/Compose files without modifying Docker Engine or `/var/lib/docker`.
+- Validates Linux ARM64, Docker Engine, Docker Compose, user Docker access, Python 3, `/` and `$HOME` capacity, and repository/Compose files without modifying Docker Engine, `/var/lib/docker`, host firewall rules, or Arduino App Lab directories.
 - Runs `scripts/setup/prepare_docker_dirs.py --apply-chown` (via `sudo` if needed) to prepare the 7 repository-relative persistent directories with exact container UID:GID ownership.
-- Generates `unoQ_docker/compose/.env` from `.env.example` on first deployment with strong random InfluxDB admin credentials and API token (`chmod 600`), never prints generated secrets, never overwrites existing `.env`, and aborts safely if `.env` is incomplete/invalid or if `influxdb/data/influxd.bolt` already exists without `.env`.
-- Checks root free space (`>= 700 MB`) before each pinned ARM64 image pull (`eclipse-mosquitto:2.0.22`, `influxdb:2.7.12-alpine`, `nodered/node-red:4.0.9`, `amir20/dozzle:v8.14.12`, `python:3.12.16-slim-bookworm`) and before building `unoq_gateway`. Stops safely without pruning or deleting any image if root free space drops below `700 MB`.
-- Validates `compose.yaml`, builds `gateway`, starts all 5 services (`docker compose up -d --remove-orphans`, never `down -v`), waits for all health checks, and verifies loopback bindings, InfluxDB/SQLite persistence, and internal DNS/TCP connectivity.
+- Verifies that `192.168.68.129` is actually assigned to a local interface on UNO Q (stops immediately with a clear error if unavailable).
+- Creates `unoQ_docker/compose/.env` from `.env.unoq.example` on first run (strong random InfluxDB credentials & token, `chmod 600`, never printed), or **safely migrates** an existing loopback `.env` to the `192.168.68.129` LAN bindings while preserving all existing InfluxDB credentials and tokens.
+- Checks all 5 requested host ports (`1883`, `8086`, `1880`, `8080`, `8090`) on `192.168.68.129` for conflicts before starting containers.
+- Checks root free space (`>= 700 MB`) before each pinned ARM64 image pull and before building `unoq_gateway` (stops safely without pruning or deleting images if space drops below `700 MB`).
+- Validates `compose.yaml`, builds `gateway`, recreates only affected project containers (`docker compose up -d --remove-orphans`, never `down -v`), waits for all 5 health checks, and verifies Mosquitto anonymous access, InfluxDB/SQLite persistence, and both internal (`127.0.0.1:8090/health`) and LAN-bound (`http://192.168.68.129:8090/health`) Gateway endpoints.
 
 ---
 
-## 2. Subsequent Update Procedure
-
-To pull approved updates from `origin/develop` and update only changed containers while preserving `.env` and persistent data:
+## 4. Subsequent Update Procedure
 
 ```bash
 cd /home/arduino/unoq_edge_gateway
@@ -49,89 +90,29 @@ bash scripts/deployment/update_unoq.sh
 ```
 
 `update_unoq.sh`:
-1. Verifies execution inside the repository checkout on branch `develop`.
-2. Refuses to proceed if there are any local modifications to tracked or unignored files.
-3. Fetches and pulls `origin/develop` using `--ff-only` (never commits, pushes, or force-resets).
-4. Invokes `bash scripts/deployment/deploy_unoq.sh` to validate `.env` and rebuild/recreate only changed containers while retaining all persistent application data.
+1. Verifies execution inside `/home/arduino/unoq_edge_gateway` on branch `develop`.
+2. Refuses to proceed if any tracked or unignored local modifications exist.
+3. Fetches and fast-forward pulls `origin/develop` (`--ff-only`; never commits or pushes).
+4. Invokes `bash scripts/deployment/deploy_unoq.sh` to validate/preserve `.env` and persistent data, verify `192.168.68.129` and ports, and recreate only changed containers.
 
 ---
 
-## 3. InfluxDB Credentials & Secure Retrieval
+## 5. InfluxDB Credentials & Secure Retrieval
 
-InfluxDB 2.x is initialized automatically on first startup using credentials generated by `deploy_unoq.sh` in `unoQ_docker/compose/.env` (mode `0600`, excluded from Git). Existing credentials are preserved on repeat runs and across container recreations.
+InfluxDB 2.x is initialized once on first startup using `INFLUXDB_INIT_*` in `unoQ_docker/compose/.env` (mode `0600`, excluded from Git). Existing credentials are preserved on repeat deployments, LAN migrations, and container recreations.
 
-To retrieve your InfluxDB admin username, password, organization (`unoq_edge`), bucket (`telemetry_raw`, `30d` retention), or admin token over an authenticated SSH session:
-
+To inspect your InfluxDB admin credentials and token over an authenticated SSH session:
 ```bash
 cd /home/arduino/unoq_edge_gateway
 grep '^INFLUXDB_INIT_' unoQ_docker/compose/.env
 ```
 
-> Never commit `unoQ_docker/compose/.env` or paste its token/password into tracked files or shared logs.
-
 ---
 
-## 4. Loopback Access & Security Boundaries (Development-Only)
+## 6. Recovery and Rollback Procedures
 
-All published host ports remain bound exclusively to `127.0.0.1`:
-- Mosquitto: `127.0.0.1:11883 -> 1883` (`allow_anonymous true`, loopback-only)
-- InfluxDB: `127.0.0.1:18086 -> 8086` (admin auth + token required)
-- Node-RED: `127.0.0.1:11880 -> 1880` (auth disabled during initial dev, loopback-only)
-- Dozzle: `127.0.0.1:18080 -> 8080` (auth disabled during initial dev, `DOZZLE_ENABLE_ACTIONS=false`, `DOZZLE_ENABLE_SHELL=false`, loopback-only)
-- Gateway: internal Docker network (`unoq_edge_internal`) only
-
-For remote browser access from your workstation over SSH:
-```bash
-ssh -L 11880:127.0.0.1:11880 -L 18080:127.0.0.1:18080 -L 18086:127.0.0.1:18086 arduino@<UNOQ_IP>
-```
-
-Local MQTT CLI testing on the UNO Q host (no `-u`/`-P` flags required in development-only mode):
-```bash
-docker exec unoq_mosquitto mosquitto_sub -h 127.0.0.1 -p 1883 -t 'gateway01/#' -v
-```
-
-### Planned Security Stage (Not Yet Enabled)
-Before binding any service to a LAN interface or connecting physical ESP32 field devices over Wi-Fi, a subsequent security stage will add:
-- Mosquitto `allow_anonymous false`, per-identity `password_file`, and topic `acl_file`.
-- Node-RED `adminAuth` and `credentialSecret`.
-- Dozzle authentication.
-- TLS encryption for broker and external interfaces.
-
----
-
-## 5. Recovery and Rollback Procedures
-
-### A. Stopping Safely Without Data Loss
-Never run `docker compose down -v` or `docker system prune`. To stop containers while keeping all bind-mounted data and `.env` intact:
-```bash
-cd /home/arduino/unoq_edge_gateway/unoQ_docker/compose
-docker compose down
-```
-
-### B. Low Root Disk Space (`< 700 MB`)
-If `deploy_unoq.sh` stops because root free space fell below `700 MB`:
-1. Inspect disk usage (`df -h /`, `du -sh /var/log/*`, `docker system df`) without deleting Arduino-managed images.
-2. Free space from non-essential temporary files or rotated host logs outside Arduino App Lab.
-3. Re-run `bash scripts/deployment/deploy_unoq.sh` (existing `.env` and database files are preserved).
-
-### C. Incomplete or Invalid `.env` Recovery
-If `deploy_unoq.sh` halts because `.env` is missing while `unoQ_docker/influxdb/data/influxd.bolt` exists, or `.env` is incomplete:
-1. Restore the original `.env` if backed up, or inspect missing keys against `unoQ_docker/compose/.env.example`.
-2. Do not delete `unoQ_docker/influxdb/data/influxd.bolt` or `unoQ_gateway/data/gateway.db` unless intentionally resetting database state.
-3. Re-run `bash scripts/deployment/deploy_unoq.sh`.
-
-### D. Code Rollback to a Previous Known-Good Commit
-Persistent runtime data (`unoQ_docker/*/data/`, `unoQ_gateway/data/`, `.env`) is excluded from Git and untouched by Git checkout operations:
-```bash
-cd /home/arduino/unoq_edge_gateway
-git log --oneline -n 10
-git checkout <KNOWN_GOOD_COMMIT_SHA> -- unoQ_docker/compose/compose.yaml unoQ_gateway/ unoQ_docker/mosquitto/config/
-bash scripts/deployment/deploy_unoq.sh
-```
-Or inspect an earlier commit cleanly in a temporary branch (without pushing):
-```bash
-cd /home/arduino/unoq_edge_gateway
-git checkout -b rollback_verify <KNOWN_GOOD_COMMIT_SHA>
-bash scripts/deployment/deploy_unoq.sh
-```
-When ready to return to `develop`, switch back (`git checkout develop`) and run `bash scripts/deployment/update_unoq.sh`.
+- **Stop without data loss:** `cd /home/arduino/unoq_edge_gateway/unoQ_docker/compose && docker compose down` (never run `docker compose down -v` or `docker system prune`).
+- **Missing `192.168.68.129` IP:** Confirm UNO Q Wi-Fi/Ethernet lease (`ip -4 addr show`) and ensure `192.168.68.129` is assigned before re-running `deploy_unoq.sh`.
+- **Host port conflict (`1883`, `8086`, `1880`, `8080`, `8090`):** Inspect `sudo ss -tulnp` to identify the conflicting native service or listener on UNO Q.
+- **Low root disk space (`< 700 MB`):** Inspect `df -h /` and `docker system df`, clear non-essential logs/temp files outside Arduino App Lab, and re-run `bash scripts/deployment/deploy_unoq.sh`.
+- **Code rollback:** Use `git checkout <KNOWN_GOOD_COMMIT_SHA> -- ...` (or temporary branch) and re-run `bash scripts/deployment/deploy_unoq.sh`; persistent data and `.env` remain untouched.

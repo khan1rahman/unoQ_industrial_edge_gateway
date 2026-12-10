@@ -5,6 +5,7 @@ terminal/
 .env
 .env.*
 !.env.example
+!.env.unoq.example
 *.pem
 *.key
 *.p12
