@@ -66,6 +66,7 @@ Onboarding & operational topic contract (`unoq_gateway`):
   - Uplink (telemetry): `unoq_gateway/<zone>/<subzone>/<location>/telemetry/<device_type>/<device_id>`
   - Downlink (cmd): `unoq_gateway/<zone>/<subzone>/<location>/cmd/<device_type>/<device_id>`
 - **Validated Gatekeeper Output (Node-RED → InfluxDB):** `unoq_gateway/validated/<device_id>/telemetry`
+- **Sensor-Fault Alerts (UI / Node-RED / future AWS IoT Core):** `unoq_gateway/alerts/<device_id>` (failed `-1` sensor readings are stripped and never routed to InfluxDB or SQLite; active failures are reflected as `sensor_status: "sensor_failure"` on `/devices` and will later forward to AWS IoT Core Rules Engine → Lambda)
 
 ---
 

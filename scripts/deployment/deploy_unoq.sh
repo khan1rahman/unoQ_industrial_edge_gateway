@@ -714,6 +714,8 @@ dynsec("createRole", "role_nodered")
 for acl in (
     ("subscribePattern", "unoq_gateway/validated/#", "allow"),
     ("publishClientReceive", "unoq_gateway/validated/#", "allow"),
+    ("subscribePattern", "unoq_gateway/alerts/#", "allow"),
+    ("publishClientReceive", "unoq_gateway/alerts/#", "allow"),
     ("subscribePattern", "unoq_gateway/+/+/+/status/#", "allow"),
     ("publishClientReceive", "unoq_gateway/+/+/+/status/#", "allow"),
     ("publishClientSend", "unoq_gateway/+/+/+/cmd/#", "allow"),

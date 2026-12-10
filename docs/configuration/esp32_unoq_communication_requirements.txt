@@ -1,0 +1,199 @@
+================================================================================
+ESP32 FIRMWARE REQUIREMENTS FOR UNO Q EDGE GATEWAY COMMUNICATION
+================================================================================
+Target Firmware : esp32_devices/esp32_mqtt_device/device01 (ESP32-S WROOM, Arduino)
+Target Server   : Arduino UNO Q Edge Gateway (192.168.68.129)
+Scope           : Single device type ("sensor") with TLS, Dynamic Security
+                  onboarding, NVS persistence, heartbeat/LWT, and sensor_v1
+                  telemetry schema. (Relay/other actuators deferred.)
+================================================================================
+
+1. TRANSPORT, TLS & TIME SYNCHRONIZATION
+--------------------------------------------------------------------------------
+1.1 Broker Endpoint
+    - Host : 192.168.68.129
+    - Port : 8883 (MQTTS over TLS; plaintext port 1883 is NOT exposed on LAN)
+    - Protocol : MQTT v3.1.1 over TLS 1.2 (Mosquitto accepts TLS 1.2 & TLS 1.3)
+
+1.2 Server-Only TLS Verification (No Mutual TLS)
+    - Use WiFiClientSecure with ca.crt from UNO Q:
+        /home/arduino/unoq_edge_gateway/unoQ_docker/mosquitto/unoq_mosquitto_certs/ca.crt
+    - Call setCACert(MQTT_CA_CERT). Do NOT call setInsecure().
+    - Do NOT configure client certificates (setCertificate / setPrivateKey);
+      Mosquitto uses require_certificate false.
+    - Note for Arduino-ESP32 mbedTLS 2.x: keep using the TlsMqttClient wrapper
+      that connects to IP 192.168.68.129 while passing DNS SAN "unoq_mosquitto"
+      for hostname verification (both IP:192.168.68.129 and DNS:unoq_mosquitto
+      exist in server.crt SAN).
+
+1.3 NTP Time Synchronization
+    - ESP32 boots at epoch 0 (1970-01-01). TLS certificate date verification
+      requires valid UTC time before connecting to Mosquitto.
+    - Synchronize via configTime(...) after Wi-Fi connects and wait until
+      time(nullptr) >= 1700000000 before starting any MQTT/TLS connection.
+
+
+2. LIBRARIES, TASK STACKS & MQTT BUFFER SIZES
+--------------------------------------------------------------------------------
+2.1 PlatformIO Dependencies (platformio.ini)
+    - knolleary/PubSubClient@^2.8
+    - bblanchon/ArduinoJson@^7 (for safe parsing of onboarding confirmation
+      and downlink command JSON payloads)
+    - Built-in Arduino-ESP32 libraries: WiFi.h, WiFiClientSecure.h,
+      Preferences.h, esp_mac.h, time.h
+
+2.2 Required Buffer & Struct Sizes
+    - Onboarding confirmation JSON (~460-520 bytes) exceeds PubSubClient's
+      default 256-byte buffer and the current 320-byte struct limit.
+    - Update esp_structs.h:
+        MQTT_TOPIC_MAX_LEN   >= 128U
+        MQTT_PAYLOAD_MAX_LEN >= 768U
+    - Update mqtt_handler.cpp:
+        MQTT_CLIENT_BUFFER_SIZE >= 1024U (passed to setBufferSize)
+
+2.3 FreeRTOS Stack Sizes
+    - Keep MQTT task stacks large enough for mbedTLS handshakes:
+        MQTT_SUB_TASK_STACK_SIZE >= 8192U (10240U recommended with ArduinoJson)
+        MQTT_PUB_TASK_STACK_SIZE >= 6144U
+
+
+3. DEVICE IDENTITY & CREDENTIALS
+--------------------------------------------------------------------------------
+3.1 Hardware MAC & Device ID Derivation
+    - Read factory Wi-Fi STA MAC via esp_read_mac(mac, ESP_MAC_WIFI_STA).
+    - Normalize mac_id (e.g., "aa:bb:cc:dd:ee:ff" or "aabbccddeeff").
+    - Format device_id strictly as:
+        sensor_<12_lowercase_hex_mac>   (example: "sensor_aabbccddeeff")
+    - Regex enforced by UNO Q gateway SQLite rules: ^sensor_[0-9a-f]{12}$
+    - Gateway verifies that device_id == "sensor_" + normalized(mac_id).
+      Any mismatch causes immediate rejection and MAC blacklisting.
+
+3.2 Bootstrap Onboarding Secrets (Retrieve from UNO Q, Never Commit to Git)
+    - On UNO Q, inspect:
+        cat /home/arduino/unoq_edge_gateway/secrets/esp32_onboarding.env
+    - Configure in local non-committed credentials.h:
+        MQTT_ONBOARDING_USERNAME = "esp32_device_sensor"
+        MQTT_ONBOARDING_PASSWORD = "<from esp32_onboarding.env>"
+        FACTORY_ONBOARDING_TOKEN = "<from esp32_onboarding.env>"
+
+
+4. NON-VOLATILE STORAGE (NVS / Preferences.h)
+--------------------------------------------------------------------------------
+4.1 Persisted Provisioning Keys (Namespace: "unoq_cfg")
+    - Use Preferences.h (ESP32 NVS flash) instead of legacy EEPROM.
+    - Store after successful onboarding:
+        provisioned   (bool)
+        mqtt_user     (String: assigned per-device username, e.g. sensor_<mac>)
+        mqtt_pass     (String: 32-char per-device MQTT password)
+        t_heartbeat   (String: assigned heartbeat topic)
+        t_status      (String: assigned status/LWT topic)
+        t_uplink      (String: assigned telemetry uplink topic)
+        t_downlink    (String: assigned command downlink topic)
+        hb_timeout_s  (uint32_t: gateway heartbeat timeout in seconds)
+
+4.2 Boot Mode Selection & Reset
+    - On boot: if Preferences has provisioned == true and all 6 strings are
+      non-empty, enter OPERATIONAL mode directly without re-onboarding.
+    - Otherwise, enter PROVISIONING (Onboarding) mode.
+    - Support a local factory reset (e.g., GPIO button held at boot or serial
+      command) to clear "unoq_cfg" when re-provisioning is intentionally needed.
+
+
+5. TWO-PHASE MQTT LIFECYCLE
+--------------------------------------------------------------------------------
+5.1 Phase A: PROVISIONING (Onboarding) Mode
+    - Connect over TLS (8883) with:
+        client_id = device_id
+        username  = MQTT_ONBOARDING_USERNAME ("esp32_device_sensor")
+        password  = MQTT_ONBOARDING_PASSWORD
+        LWT       = NONE (DO NOT set a Will/LWT during onboarding! Mosquitto
+                    Dynamic Security role_onboarding_sensor blocks publishing to
+                    any topic except unoq_gateway/request/onboarding/, so setting
+                    an LWT causes CONNECT to fail with rc=5 Not authorized.)
+    - Subscribe (QoS 1) to:
+        unoq_gateway/status/onboarding
+    - Publish (retain=false) onboarding request JSON to:
+        unoq_gateway/request/onboarding/
+      Exact required payload:
+        {
+          "device_id": "sensor_<12_hex_mac>",
+          "device_type": "sensor",
+          "payload_schema": "sensor_v1",
+          "mac_id": "<aa:bb:cc:dd:ee:ff>",
+          "factory_token": "<FACTORY_ONBOARDING_TOKEN>"
+        }
+    - Handle messages arriving on unoq_gateway/status/onboarding:
+        - Parse JSON with ArduinoJson.
+        - Ignore messages where doc["device_id"] != my_device_id (shared topic).
+        - If doc["status"] == "denied":
+            Log doc["reason"]; stop onboarding loop and indicate error (LED/backoff)
+            because UNO Q has recorded mac_id in SQLite denied_devices.
+        - If doc["status"] == "authenticated":
+            Read doc["mqtt_username"], doc["mqtt_password"],
+            doc["heartbeat_timeout_sec"], and doc["topics"] object:
+              topics.heartbeat
+              topics.status
+              topics.uplink
+              topics.downlink
+            Persist all values to NVS ("unoq_cfg"), set provisioned = true,
+            disconnect onboarding session, and switch to OPERATIONAL mode.
+
+5.2 Phase B: OPERATIONAL Mode
+    - Connect over TLS (8883) with:
+        client_id = device_id
+        username  = saved mqtt_user ("sensor_<12_hex_mac>")
+        password  = saved mqtt_pass
+        LWT topic = saved topics.status
+        LWT QoS   = 1, retain = true
+        LWT msg   = {"device_id":"sensor_<12_hex_mac>","status":"offline"}
+    - Subscribe (QoS 1) ONLY to saved topics.downlink.
+    - Do NOT publish telemetry or subscribe to any other device's topics;
+      Mosquitto Dynamic Security strictly restricts each device to its own
+      assigned topics.
+    - If OPERATIONAL connect() fails with rc=5 (Not authorized), the device may
+      have been revoked/denied in UNO Q; log error and enter backoff (do not
+      flood the broker).
+
+
+6. OPERATIONAL MESSAGING CONTRACTS (DEFAULT TOPICS & PAYLOADS)
+--------------------------------------------------------------------------------
+Gateway default hierarchy:
+  unoq_gateway/<zone>/<subzone>/<location>/<channel>/sensor/<device_id>
+(Defaults: zone="zone01", subzone="subzone01", location="default", returned in
+the onboarding confirmation payload; firmware must always use the topics
+received during onboarding rather than hardcoding zone/subzone/location.)
+
+6.1 Heartbeat (Publish every 20s-30s; must be < hb_timeout_s = 60s)
+    - Topic   : saved topics.heartbeat
+    - Retain  : false
+    - Payload : {"device_id":"sensor_<12_hex_mac>","timestamp":<unix_epoch_sec>}
+    - Gateway behavior: transitions device to "online" on first heartbeat and
+      publishes {"device_id":"...","status":"online"} on topics.status. If no
+      heartbeat arrives within 60s, gateway marks device "offline" in SQLite
+      and publishes offline status on topics.status.
+
+6.2 Uplink Telemetry (sensor_v1 schema)
+    - Topic   : saved topics.uplink
+    - Retain  : false
+    - Required exact JSON fields & validated bounds:
+        device_id       (string, must match authenticated device_id)
+        device_type     (string, must be "sensor")
+        device_location (string, non-empty, e.g. "default" or room name)
+        timestamp       (integer >= 0, Unix epoch seconds from NTP)
+        temperature     (number, not boolean, -100.0 .. 200.0)
+        humidity        (number, not boolean, 0.0 .. 100.0)
+        distance        (number, not boolean, 0.0 .. 100000.0)
+    - Telemetry must NOT be queued/published while still in PROVISIONING mode.
+
+6.3 Downlink Commands
+    - Topic   : saved topics.downlink
+    - Firmware subscribes and routes incoming command payloads to rx_handler_task.
+
+
+7. SECURITY & GIT HYGIENE
+--------------------------------------------------------------------------------
+- Never commit Wi-Fi passwords, MQTT_ONBOARDING_PASSWORD, FACTORY_ONBOARDING_TOKEN,
+  or NVS-dumped per-device passwords into Git.
+- Keep secrets in gitignored local headers (e.g., credentials.h) or inject via
+  build-time untracked configuration.
+================================================================================

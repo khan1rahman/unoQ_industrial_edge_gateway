@@ -53,6 +53,8 @@ class MqttGatekeeper:
         self.connected_event = threading.Event()
         self._stop_event = threading.Event()
         self._worker_lock = threading.Lock()
+        self._faults_lock = threading.Lock()
+        self._active_sensor_faults: dict[str, list[str]] = {}
         self._watchdog_thread: threading.Thread | None = None
 
         self._client = mqtt.Client(
@@ -72,6 +74,11 @@ class MqttGatekeeper:
     def is_connected(self) -> bool:
         """Return True when the MQTT client is currently connected to Mosquitto."""
         return self.connected_event.is_set()
+
+    def get_active_sensor_faults(self) -> dict[str, list[str]]:
+        """Return a snapshot of active sensor-fault alerts keyed by device_id."""
+        with self._faults_lock:
+            return {k: list(v) for k, v in self._active_sensor_faults.items()}
 
     def start(self) -> None:
         """Connect to Mosquitto, start the MQTT network loop and heartbeat watchdog."""
@@ -320,9 +327,15 @@ class MqttGatekeeper:
             return
 
         res = validate_telemetry_payload(payload, dev, schema_row)
-        if not res.ok or res.normalized is None:
+        if not res.ok:
             self.repo.record_event("telemetry_rejected", dev["device_id"], dev["mac_id"], res.reason)
             logger.warning("Rejected telemetry from %s: %s", dev["device_id"], res.reason)
+            return
+
+        self._update_sensor_fault_state(dev, res.faulty_sensors)
+
+        if res.normalized is None:
+            # All sensor channels reported -1; never route failed readings to InfluxDB or SQLite.
             return
 
         self.repo.mark_telemetry(dev["device_id"])
@@ -332,6 +345,43 @@ class MqttGatekeeper:
             qos=1,
             retain=False,
         )
+
+    def _update_sensor_fault_state(self, dev: dict[str, Any], faulty_sensors: tuple[str, ...]) -> None:
+        """Track active -1 sensor faults in memory and emit alerts on state transitions."""
+        device_id = dev["device_id"]
+        next_faults = sorted(set(faulty_sensors))
+
+        with self._faults_lock:
+            prev_faults = self._active_sensor_faults.get(device_id, [])
+            if next_faults == prev_faults:
+                return
+            if next_faults:
+                self._active_sensor_faults[device_id] = next_faults
+            else:
+                self._active_sensor_faults.pop(device_id, None)
+
+        state = "active" if next_faults else "resolved"
+        alert_topic = f"{self.config.topic_prefix}/alerts/{device_id}"
+        alert_payload = {
+            "device_id": device_id,
+            "mac_id": dev["mac_id"],
+            "device_type": dev["device_type"],
+            "zone": dev["zone"],
+            "subzone": dev["subzone"],
+            "location": dev["location"],
+            "alert_type": "sensor_fault",
+            "state": state,
+            "severity": "warning" if next_faults else "info",
+            "faulty_sensors": next_faults,
+            "timestamp_utc": utc_now_iso(),
+        }
+        if next_faults:
+            logger.warning("Sensor fault alert (%s): %s -> %s", state, device_id, next_faults)
+        else:
+            logger.info("Sensor fault resolved for %s", device_id)
+
+        if self.is_connected:
+            self._client.publish(alert_topic, payload=json.dumps(alert_payload), qos=1, retain=True)
 
     def _process_heartbeat(self, dev: dict[str, Any], raw_payload: bytes) -> None:
         # Accept JSON payload containing matching device_id (or empty/simple heartbeat)
@@ -420,6 +470,8 @@ class MqttGatekeeper:
             removed = self.repo.deny_authenticated_device(device_id, reason)
             if not removed:
                 return None
+            with self._faults_lock:
+                self._active_sensor_faults.pop(device_id, None)
             if self.is_connected:
                 self.dynsec.disable_device_client(device_id)
                 self._client.publish(

@@ -123,14 +123,18 @@ class DynsecClient:
             if "exists" in err.lower():
                 upd_resp = self.send_commands(
                     [
-                        {"command": "setClientPassword", "username": device_id, "password": password},
+                        {
+                            "command": "modifyClient",
+                            "username": device_id,
+                            "password": password,
+                            "roles": [{"rolename": role_name, "priority": 1}],
+                        },
                         {"command": "enableClient", "username": device_id},
-                        {"command": "addClientRole", "username": device_id, "rolename": role_name, "priority": 1},
                     ]
                 )
                 for item in upd_resp:
                     item_err = str(item.get("error", ""))
-                    if item_err and "already" not in item_err.lower():
+                    if item_err:
                         raise RuntimeError(f"Dynamic Security client update failed: {item_err}")
             else:
                 raise RuntimeError(f"Dynamic Security createClient failed: {err}")

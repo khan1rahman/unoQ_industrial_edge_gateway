@@ -139,6 +139,21 @@ class TestGatewayGatekeeper(unittest.TestCase):
         del missing_field["distance"]
         self.assertFalse(validate_telemetry_payload(missing_field, dev, schema).ok)
 
+        all_faulty = dict(valid, temperature=-1, humidity=-1, distance=-1)
+        all_res = validate_telemetry_payload(all_faulty, dev, schema)
+        self.assertTrue(all_res.ok)
+        self.assertIsNone(all_res.normalized)
+        self.assertEqual(set(all_res.faulty_sensors), {"temperature", "humidity", "distance"})
+
+        partial_faulty = dict(valid, distance=-1)
+        part_res = validate_telemetry_payload(partial_faulty, dev, schema)
+        self.assertTrue(part_res.ok)
+        assert part_res.normalized is not None
+        self.assertNotIn("distance", part_res.normalized)
+        self.assertEqual(part_res.normalized["temperature"], 26.5)
+        self.assertEqual(part_res.normalized["quality"], "partial")
+        self.assertEqual(part_res.faulty_sensors, ("distance",))
+
     def test_heartbeat_watchdog_stale_detection_and_revoke(self) -> None:
         self.repo.upsert_authenticated_device(
             device_id="sensor_001122334455",

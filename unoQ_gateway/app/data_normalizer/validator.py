@@ -33,6 +33,7 @@ class TelemetryValidationResult:
     ok: bool
     reason: str
     normalized: dict[str, Any] | None = None
+    faulty_sensors: tuple[str, ...] = ()
 
 
 def normalize_mac(raw_mac: Any) -> str | None:
@@ -186,12 +187,26 @@ def _check_field_value(value: Any, spec: dict[str, Any]) -> bool:
     return False
 
 
+def _is_sensor_fault_sentinel(value: Any, spec: dict[str, Any]) -> bool:
+    """Return True when a numeric sensor measurement carries the -1 fault sentinel."""
+    if spec.get("type") != "number":
+        return False
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return float(value) == -1.0
+
+
 def validate_telemetry_payload(
     payload: Any,
     expected_device: dict[str, Any],
     schema_row: dict[str, Any],
 ) -> TelemetryValidationResult:
-    """Validate telemetry JSON against the authenticated device and schema definition."""
+    """Validate telemetry JSON against the authenticated device and schema definition.
+
+    Numeric sensor fields equal to -1 are treated as sensor-fault sentinels:
+    they are excluded from normalized telemetry (never routed to InfluxDB/SQLite)
+    and reported in `faulty_sensors` so the gateway can raise a UI/cloud alert.
+    """
     if not isinstance(payload, dict):
         return TelemetryValidationResult(ok=False, reason="payload_not_object")
 
@@ -206,14 +221,41 @@ def validate_telemetry_payload(
         return TelemetryValidationResult(ok=False, reason="device_type_mismatch")
 
     field_specs: dict[str, dict[str, Any]] = schema_row.get("field_specs", {})
-    for field_name, spec in field_specs.items():
-        if field_name not in payload:
-            continue
-        if not _check_field_value(payload[field_name], spec):
-            return TelemetryValidationResult(ok=False, reason=f"invalid_field:{field_name}")
+    faulty_sensors: list[str] = []
+    valid_measurement_count = 0
+    normalized: dict[str, Any] = {}
 
-    normalized = dict(payload)
+    for field_name, val in payload.items():
+        spec = field_specs.get(field_name)
+        if spec is None:
+            normalized[field_name] = val
+            continue
+        if _is_sensor_fault_sentinel(val, spec):
+            faulty_sensors.append(field_name)
+            continue
+        if not _check_field_value(val, spec):
+            return TelemetryValidationResult(ok=False, reason=f"invalid_field:{field_name}")
+        if spec.get("type") == "number":
+            valid_measurement_count += 1
+        normalized[field_name] = val
+
+    if valid_measurement_count == 0:
+        return TelemetryValidationResult(
+            ok=True,
+            reason="all_sensors_faulty",
+            normalized=None,
+            faulty_sensors=tuple(faulty_sensors),
+        )
+
     normalized["zone"] = expected_device["zone"]
     normalized["subzone"] = expected_device["subzone"]
     normalized["location"] = expected_device["location"]
-    return TelemetryValidationResult(ok=True, reason="ok", normalized=normalized)
+    normalized["quality"] = "partial" if faulty_sensors else "ok"
+    if faulty_sensors:
+        normalized["faulty_sensors"] = list(faulty_sensors)
+    return TelemetryValidationResult(
+        ok=True,
+        reason="ok",
+        normalized=normalized,
+        faulty_sensors=tuple(faulty_sensors),
+    )

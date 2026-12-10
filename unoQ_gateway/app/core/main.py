@@ -131,6 +131,7 @@ def start_http_server(
         def do_GET(self) -> None:  # noqa: N802
             if self.path == "/health":
                 counts = repo.get_counts()
+                faults = gatekeeper.get_active_sensor_faults()
                 self._send_json(
                     200,
                     {
@@ -139,18 +140,26 @@ def start_http_server(
                         "gateway_id": settings.gateway_id,
                         "environment": settings.environment,
                         "mqtt_connected": gatekeeper.is_connected,
+                        "sensor_fault_devices": len(faults),
                         **counts,
                     },
                 )
                 return
 
             if self.path == "/devices":
+                faults = gatekeeper.get_active_sensor_faults()
+                auth_devs = repo.list_authenticated_devices()
+                for dev in auth_devs:
+                    dev_faults = faults.get(dev["device_id"], [])
+                    dev["sensor_faults"] = dev_faults
+                    dev["sensor_status"] = "sensor_failure" if dev_faults else "ok"
                 self._send_json(
                     200,
                     {
                         "defaults": repo.get_defaults(),
-                        "authenticated_devices": repo.list_authenticated_devices(),
+                        "authenticated_devices": auth_devs,
                         "denied_devices": repo.list_denied_devices(),
+                        "active_sensor_faults": faults,
                     },
                 )
                 return
