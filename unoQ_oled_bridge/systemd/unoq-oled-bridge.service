@@ -1,0 +1,17 @@
+[Unit]
+Description=UNO Q Edge Gateway SH1106 OLED Router Bridge
+After=network-online.target docker.service arduino-router.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/arduino/unoq_edge_gateway
+ExecStart=/usr/bin/python3 -u /home/arduino/unoq_edge_gateway/unoQ_oled_bridge/python/oled_bridge.py
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

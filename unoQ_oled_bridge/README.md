@@ -35,5 +35,14 @@ arduino-cli upload  --fqbn arduino:zephyr:unoq /home/arduino/unoq_edge_gateway/u
 ```
 Then run the Python bridge on UNO Q:
 ```bash
-python3 /home/arduino/unoq_edge_gateway/unoQ_oled_bridge/python/oled_bridge.py
+sudo python3 /home/arduino/unoq_edge_gateway/unoQ_oled_bridge/python/oled_bridge.py
+```
+
+### Auto-Start on Boot (`systemd`)
+```bash
+bash /home/arduino/unoq_edge_gateway/unoQ_oled_bridge/systemd/install_oled_service.sh
+```
+Check logs anytime with:
+```bash
+sudo journalctl -u unoq-oled-bridge.service -f
 ```
