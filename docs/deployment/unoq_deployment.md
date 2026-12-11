@@ -43,28 +43,33 @@
 
 ---
 
-## 2. ESP32 MQTT TLS & Onboarding Configuration (Sensor Device)
+## 2. ESP32 MQTT TLS & Onboarding Configuration
 
 `deploy_unoq.sh` generates:
 - Local Mosquitto CA (`unoQ_docker/mosquitto/unoq_mosquitto_certs/ca.crt`) and SAN server cert (`192.168.68.129`, `127.0.0.1`, `mosquitto`, `localhost`).
 - `secrets/esp32_onboarding.env` (`0600`, excluded from Git) containing `MQTT_ONBOARDING_USERNAME=esp32_device_sensor`, `MQTT_ONBOARDING_PASSWORD`, and `FACTORY_ONBOARDING_TOKEN`.
+- `secrets/esp32_relay_onboarding.env` (`0600`, excluded from Git) containing `MQTT_ONBOARDING_USERNAME=esp32_device_relay`, `MQTT_ONBOARDING_PASSWORD`, and `FACTORY_ONBOARDING_TOKEN` (`FACTORY_ONBOARDING_TOKEN_RELAY`).
 - `unoQ_docker/mosquitto/dynsec/dynamic-security.json` (`0600`, `1883:1883`, excluded from Git).
 
 Retrieve the public `ca.crt` and onboarding secrets over SSH on UNO Q:
 ```bash
 cat /home/arduino/unoq_edge_gateway/unoQ_docker/mosquitto/unoq_mosquitto_certs/ca.crt
 cat /home/arduino/unoq_edge_gateway/secrets/esp32_onboarding.env
+cat /home/arduino/unoq_edge_gateway/secrets/esp32_relay_onboarding.env
 ```
 
 Onboarding & operational topic contract (`unoq_gateway`):
 - **Onboarding request (device publishes):** `unoq_gateway/request/onboarding/`
-  `{"device_id":"sensor_<mac>","device_type":"sensor","payload_schema":"sensor_v1","mac_id":"<mac>","factory_token":"<token>"}`
-- **Onboarding status (device subscribes):** `unoq_gateway/status/onboarding` (returns per-device MQTT credentials + assigned `heartbeat`, `status`, `uplink`, `downlink` topics to persist in EEPROM/NVS)
+  - Sensor (`sensor_v1`): `{"device_id":"sensor_<mac>","device_type":"sensor","payload_schema":"sensor_v1","mac_id":"<mac>","factory_token":"<sensor_token>"}`
+  - 4-Channel Relay (`4ch_relay_module`): `{"device_id":"4ch_relay_v1_<mac>","device_type":"relay_module","payload_schema":"4ch_relay_module","mac_id":"<mac>","factory_token":"<relay_token>"}`
+- **Onboarding status (device subscribes):** `unoq_gateway/status/onboarding` (returns per-device MQTT credentials + assigned `heartbeat`, `status`/`lwt`, `uplink`, `downlink` topics to persist in EEPROM/NVS)
 - **Operational topics (defaults `zone01/subzone01/default`):**
   - Heartbeat: `unoq_gateway/<zone>/<subzone>/<location>/heartbeat/<device_type>/<device_id>`
-  - Status / LWT: `unoq_gateway/<zone>/<subzone>/<location>/status/<device_type>/<device_id>`
-  - Uplink (telemetry): `unoq_gateway/<zone>/<subzone>/<location>/telemetry/<device_type>/<device_id>`
+  - Shared Persistent LWT / Status (all devices, `retain=true`, `qos=1`): `unoq_gateway/status/devices` with payload `{"device_id":"<device_id>","status":"online"}` or `{"device_id":"<device_id>","status":"offline"}`
+  - Uplink (telemetry/status): `unoq_gateway/<zone>/<subzone>/<location>/telemetry/<device_type>/<device_id>`
+    - Relay uplink payload: `{"device_id":"4ch_relay_v1_<mac>","device_type":"4ch_relay_module","device_location":"<loc>","timestamp":<epoch>,"relay_status":[1,0,1,0]}`
   - Downlink (cmd): `unoq_gateway/<zone>/<subzone>/<location>/cmd/<device_type>/<device_id>`
+    - Relay downlink payload (also dispatchable via `POST /devices/<device_id>/cmd` on port `8090`): `{"relays":[1,0,1,0]}`
 - **Validated Gatekeeper Output (Node-RED → InfluxDB):** `unoq_gateway/validated/<device_id>/telemetry`
 - **Sensor-Fault Alerts (UI / Node-RED / future AWS IoT Core):** `unoq_gateway/alerts/<device_id>` (failed `-1` sensor readings are stripped and never routed to InfluxDB or SQLite; active failures are reflected as `sensor_status: "sensor_failure"` on `/devices` and will later forward to AWS IoT Core Rules Engine → Lambda)
 

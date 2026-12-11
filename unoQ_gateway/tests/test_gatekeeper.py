@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.data_normalizer.validator import (  # noqa: E402
     normalize_mac,
     validate_onboarding_request,
+    validate_relay_command,
     validate_telemetry_payload,
 )
 from app.device_manager.repository import GatewayDatabase  # noqa: E402
@@ -185,15 +186,104 @@ class TestGatewayGatekeeper(unittest.TestCase):
     def test_dynsec_acls(self) -> None:
         acls = build_device_role_acls(
             heartbeat_topic="unoq_gateway/z/s/l/heartbeat/sensor/s1",
-            status_topic="unoq_gateway/z/s/l/status/sensor/s1",
+            status_topic="unoq_gateway/status/devices",
             uplink_topic="unoq_gateway/z/s/l/telemetry/sensor/s1",
             downlink_topic="unoq_gateway/z/s/l/cmd/sensor/s1",
         )
         pairs = {(a["acltype"], a["topic"], a["allow"]) for a in acls}
         self.assertIn(("publishClientSend", "unoq_gateway/z/s/l/telemetry/sensor/s1", True), pairs)
         self.assertIn(("publishClientSend", "unoq_gateway/z/s/l/heartbeat/sensor/s1", True), pairs)
-        self.assertIn(("publishClientSend", "unoq_gateway/z/s/l/status/sensor/s1", True), pairs)
+        self.assertIn(("publishClientSend", "unoq_gateway/status/devices", True), pairs)
         self.assertIn(("subscribeLiteral", "unoq_gateway/z/s/l/cmd/sensor/s1", True), pairs)
+
+    def test_relay_onboarding_distinct_token(self) -> None:
+        tokens = {"sensor": "sensor_secret", "relay_module": "relay_secret"}
+        ok_res = validate_onboarding_request(
+            {
+                "device_id": "4ch_relay_v1_aabbccddeeff",
+                "device_type": "relay_module",
+                "payload_schema": "4ch_relay_module",
+                "mac_id": "aa:bb:cc:dd:ee:ff",
+                "factory_token": "relay_secret",
+            },
+            self.repo,
+            factory_tokens_by_type=tokens,
+        )
+        self.assertTrue(ok_res.ok, ok_res.reason)
+        self.assertEqual(ok_res.device_id, "4ch_relay_v1_aabbccddeeff")
+        self.assertEqual(ok_res.device_type, "relay_module")
+        self.assertEqual(ok_res.payload_schema, "4ch_relay_module")
+
+        # Sensor factory token must NOT onboard a relay_module
+        cross_res = validate_onboarding_request(
+            {
+                "device_id": "4ch_relay_v1_112233445566",
+                "device_type": "relay_module",
+                "payload_schema": "4ch_relay_module",
+                "mac_id": "11:22:33:44:55:66",
+                "factory_token": "sensor_secret",
+            },
+            self.repo,
+            factory_tokens_by_type=tokens,
+        )
+        self.assertFalse(cross_res.ok)
+        self.assertEqual(cross_res.reason, "invalid_factory_token")
+
+    def test_relay_uplink_and_downlink_validation(self) -> None:
+        dev = self.repo.upsert_authenticated_device(
+            device_id="4ch_relay_v1_aabbccddeeff",
+            mac_id="aabbccddeeff",
+            device_type="relay_module",
+            payload_schema="4ch_relay_module",
+            zone="zone01",
+            subzone="subzone01",
+            location="default",
+            heartbeat_topic="unoq_gateway/zone01/subzone01/default/heartbeat/relay_module/4ch_relay_v1_aabbccddeeff",
+            status_topic="unoq_gateway/status/devices",
+            uplink_topic="unoq_gateway/zone01/subzone01/default/telemetry/relay_module/4ch_relay_v1_aabbccddeeff",
+            downlink_topic="unoq_gateway/zone01/subzone01/default/cmd/relay_module/4ch_relay_v1_aabbccddeeff",
+            validated_topic="unoq_gateway/validated/4ch_relay_v1_aabbccddeeff/telemetry",
+        )
+        schema = self.repo.get_schema("4ch_relay_module")
+        assert schema is not None
+
+        ok_res = validate_telemetry_payload(
+            {
+                "device_id": "4ch_relay_v1_aabbccddeeff",
+                "device_type": "4ch_relay_module",
+                "device_location": "panel_a",
+                "timestamp": 1796937034,
+                "relay_status": [1, 0, 1, 0],
+            },
+            dev,
+            schema,
+        )
+        self.assertTrue(ok_res.ok, ok_res.reason)
+        assert ok_res.normalized is not None
+        self.assertEqual(ok_res.normalized["relay_status"], [1, 0, 1, 0])
+        self.assertEqual(ok_res.normalized["relay_1"], 1)
+        self.assertEqual(ok_res.normalized["relay_2"], 0)
+        self.assertEqual(ok_res.normalized["relay_3"], 1)
+        self.assertEqual(ok_res.normalized["relay_4"], 0)
+
+        bad_res = validate_telemetry_payload(
+            {
+                "device_id": "4ch_relay_v1_aabbccddeeff",
+                "device_type": "4ch_relay_module",
+                "device_location": "panel_a",
+                "timestamp": 1796937034,
+                "relay_status": [1, 0, 2, 0],
+            },
+            dev,
+            schema,
+        )
+        self.assertFalse(bad_res.ok)
+
+        cmd_ok, cmd_reason = validate_relay_command({"relays": [1, 0, 1, 0]})
+        self.assertTrue(cmd_ok, cmd_reason)
+
+        cmd_bad, _ = validate_relay_command({"relays": [1, 0, 1]})
+        self.assertFalse(cmd_bad)
 
 
 if __name__ == "__main__":

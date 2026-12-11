@@ -26,6 +26,7 @@ ENV_FILE="${COMPOSE_DIR}/.env"
 
 SECRETS_DIR="${REPO_ROOT}/secrets"
 ONBOARDING_CREDS_FILE="${SECRETS_DIR}/esp32_onboarding.env"
+RELAY_ONBOARDING_CREDS_FILE="${SECRETS_DIR}/esp32_relay_onboarding.env"
 
 MOSQUITTO_CONF_FILE="${REPO_ROOT}/unoQ_docker/mosquitto/config/mosquitto.conf"
 MOSQUITTO_TLS_CONF_FILE="${REPO_ROOT}/unoQ_docker/mosquitto/config/tls01.conf"
@@ -229,7 +230,7 @@ PY
 ensure_env_file() {
   log_info "Step C: Configuring or migrating Compose .env and ESP32 onboarding credentials..."
 
-  python3 - "$ENV_TEMPLATE_UNOQ" "$ENV_FILE" "$ONBOARDING_CREDS_FILE" "$INFLUX_BOLT_FILE" "$UNOQ_LAN_IP" <<'PY'
+  python3 - "$ENV_TEMPLATE_UNOQ" "$ENV_FILE" "$ONBOARDING_CREDS_FILE" "$RELAY_ONBOARDING_CREDS_FILE" "$INFLUX_BOLT_FILE" "$UNOQ_LAN_IP" <<'PY'
 import os
 import secrets
 import string
@@ -239,8 +240,9 @@ from pathlib import Path
 env_template = Path(sys.argv[1])
 env_file = Path(sys.argv[2])
 onboard_file = Path(sys.argv[3])
-influx_bolt = Path(sys.argv[4])
-lan_ip = sys.argv[5]
+relay_onboard_file = Path(sys.argv[4])
+influx_bolt = Path(sys.argv[5])
+lan_ip = sys.argv[6]
 
 ALPHANUM = string.ascii_letters + string.digits
 
@@ -321,6 +323,9 @@ generated_defaults = {
     "MQTT_ONBOARDING_USERNAME": lambda: "esp32_device_sensor",
     "MQTT_ONBOARDING_PASSWORD": lambda: rand_token(24),
     "FACTORY_ONBOARDING_TOKEN": lambda: rand_token(32),
+    "MQTT_ONBOARDING_RELAY_USERNAME": lambda: "esp32_device_relay",
+    "MQTT_ONBOARDING_RELAY_PASSWORD": lambda: rand_token(24),
+    "FACTORY_ONBOARDING_TOKEN_RELAY": lambda: rand_token(32),
     "GATEWAY_HEARTBEAT_TIMEOUT_SEC": lambda: "60",
     "GATEWAY_DEFAULT_ZONE": lambda: "zone01",
     "GATEWAY_DEFAULT_SUBZONE": lambda: "subzone01",
@@ -423,6 +428,24 @@ else:
     )
     write_atomic_secret(onboard_file, onboard_content)
     print("[INFO]  Generated secrets/esp32_onboarding.env (mode 0600; secret values not logged).")
+
+if relay_onboard_file.exists():
+    os.chmod(relay_onboard_file, 0o600)
+    print("[INFO]  Existing secrets/esp32_relay_onboarding.env preserved.")
+else:
+    relay_content = (
+        "# ESP32/ESP12F 4-Channel Relay Onboarding Credentials (UNO Q Edge Gateway)\n"
+        "# Generated automatically during deployment. Never commit to Git.\n"
+        f"MQTT_BROKER_HOST={lan_ip}\n"
+        f"MQTT_BROKER_PORT={final_cfg['MOSQUITTO_TLS_HOST_PORT']}\n"
+        f"MQTT_ONBOARDING_USERNAME={final_cfg['MQTT_ONBOARDING_RELAY_USERNAME']}\n"
+        f"MQTT_ONBOARDING_PASSWORD={final_cfg['MQTT_ONBOARDING_RELAY_PASSWORD']}\n"
+        f"FACTORY_ONBOARDING_TOKEN={final_cfg['FACTORY_ONBOARDING_TOKEN_RELAY']}\n"
+        "ONBOARDING_REQUEST_TOPIC=unoq_gateway/request/onboarding/\n"
+        "ONBOARDING_STATUS_TOPIC=unoq_gateway/status/onboarding\n"
+    )
+    write_atomic_secret(relay_onboard_file, relay_content)
+    print("[INFO]  Generated secrets/esp32_relay_onboarding.env (mode 0600; secret values not logged).")
 PY
 }
 
@@ -682,6 +705,8 @@ nr_u = cfg["MQTT_NODERED_USERNAME"]
 nr_p = cfg["MQTT_NODERED_PASSWORD"]
 ob_u = cfg["MQTT_ONBOARDING_USERNAME"]
 ob_p = cfg["MQTT_ONBOARDING_PASSWORD"]
+ob_relay_u = cfg["MQTT_ONBOARDING_RELAY_USERNAME"]
+ob_relay_p = cfg["MQTT_ONBOARDING_RELAY_PASSWORD"]
 
 def dynsec(*args: str, ignore_exists: bool = True) -> None:
     cmd = ["docker", "exec", "unoq_mosquitto", "mosquitto_ctrl", "-h", "127.0.0.1", "-p", "1883", "-u", gw_u, "-P", gw_p, "dynsec", *args]
@@ -718,6 +743,8 @@ for acl in (
     ("publishClientReceive", "unoq_gateway/alerts/#", "allow"),
     ("subscribePattern", "unoq_gateway/+/+/+/status/#", "allow"),
     ("publishClientReceive", "unoq_gateway/+/+/+/status/#", "allow"),
+    ("subscribeLiteral", "unoq_gateway/status/devices", "allow"),
+    ("publishClientReceive", "unoq_gateway/status/devices", "allow"),
     ("publishClientSend", "unoq_gateway/+/+/+/cmd/#", "allow"),
 ):
     dynsec("addRoleACL", "role_nodered", *acl)
@@ -735,8 +762,20 @@ for acl in (
     dynsec("addRoleACL", "role_onboarding_sensor", *acl)
 dynsec("createClient", ob_u, "-p", ob_p)
 dynsec("addClientRole", ob_u, "role_onboarding_sensor", "1")
+
+# Onboarding 4-channel relay role + client (strictly restricted to onboarding topics)
+dynsec("createRole", "role_onboarding_relay")
+for acl in (
+    ("publishClientSend", "unoq_gateway/request/onboarding/", "allow"),
+    ("subscribeLiteral", "unoq_gateway/status/onboarding", "allow"),
+    ("publishClientReceive", "unoq_gateway/status/onboarding", "allow"),
+    ("unsubscribeLiteral", "unoq_gateway/status/onboarding", "allow"),
+):
+    dynsec("addRoleACL", "role_onboarding_relay", *acl)
+dynsec("createClient", ob_relay_u, "-p", ob_relay_p)
+dynsec("addClientRole", ob_relay_u, "role_onboarding_relay", "1")
 PY
-  log_info "Dynamic Security service and esp32_device_sensor onboarding ACLs reconciled."
+  log_info "Dynamic Security service and esp32_device_sensor / esp32_device_relay onboarding ACLs reconciled."
 }
 
 # ------------------------------------------------------------------------------

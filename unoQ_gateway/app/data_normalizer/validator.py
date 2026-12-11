@@ -13,6 +13,11 @@ from app.device_manager.repository import GatewayDatabase
 
 MAC_HEX_RE = re.compile(r"^[0-9a-f]{12}$")
 
+ALLOWED_TELEMETRY_DEVICE_TYPES: dict[str, set[str]] = {
+    "sensor": {"sensor"},
+    "relay_module": {"relay_module", "4ch_relay_module"},
+}
+
 
 @dataclass(frozen=True)
 class OnboardingValidationResult:
@@ -47,9 +52,9 @@ def normalize_mac(raw_mac: Any) -> str | None:
 def validate_onboarding_request(
     payload: Any,
     repo: GatewayDatabase,
-    expected_factory_token: str,
+    factory_tokens_by_type: dict[str, str] | str,
 ) -> OnboardingValidationResult:
-    """Validate onboarding request payload fields against SQLite rules and factory token."""
+    """Validate onboarding request payload fields against SQLite rules and per-type factory token."""
     if not isinstance(payload, dict):
         return OnboardingValidationResult(ok=False, reason="payload_not_object")
 
@@ -93,21 +98,26 @@ def validate_onboarding_request(
             payload_schema=payload_schema,
         )
 
-    if not expected_factory_token or not hmac.compare_digest(raw_token, expected_factory_token):
+    rule = repo.get_rule_by_type(device_type)
+    if not rule:
         return OnboardingValidationResult(
             ok=False,
-            reason="invalid_factory_token",
+            reason="unsupported_device_type",
             device_id=device_id,
             mac_id=norm_mac,
             device_type=device_type,
             payload_schema=payload_schema,
         )
 
-    rule = repo.get_rule_by_type(device_type)
-    if not rule:
+    if isinstance(factory_tokens_by_type, str):
+        expected_token = factory_tokens_by_type
+    else:
+        expected_token = factory_tokens_by_type.get(device_type, "")
+
+    if not expected_token or not hmac.compare_digest(raw_token, expected_token):
         return OnboardingValidationResult(
             ok=False,
-            reason="unsupported_device_type",
+            reason="invalid_factory_token",
             device_id=device_id,
             mac_id=norm_mac,
             device_type=device_type,
@@ -124,7 +134,8 @@ def validate_onboarding_request(
             payload_schema=payload_schema,
         )
 
-    if device_id != f"{device_type}_{norm_mac}":
+    id_prefix = rule.get("id_prefix") or f"{device_type}_"
+    if device_id != f"{id_prefix}{norm_mac}":
         return OnboardingValidationResult(
             ok=False,
             reason="device_id_mac_mismatch",
@@ -184,6 +195,12 @@ def _check_field_value(value: Any, spec: dict[str, Any]) -> bool:
             return False
         return True
 
+    if ftype == "bit_array":
+        expected_len = int(spec.get("length", 4))
+        if not isinstance(value, list) or len(value) != expected_len:
+            return False
+        return all(not isinstance(v, bool) and isinstance(v, int) and v in (0, 1) for v in value)
+
     return False
 
 
@@ -196,17 +213,24 @@ def _is_sensor_fault_sentinel(value: Any, spec: dict[str, Any]) -> bool:
     return float(value) == -1.0
 
 
+def validate_relay_command(payload: Any, expected_channels: int = 4) -> tuple[bool, str]:
+    """Validate downlink relay command payload: {'relays': [0|1, ...]}."""
+    if not isinstance(payload, dict):
+        return False, "command_not_object"
+    relays = payload.get("relays")
+    if not isinstance(relays, list) or len(relays) != expected_channels:
+        return False, "invalid_relays_array"
+    if not all(not isinstance(v, bool) and isinstance(v, int) and v in (0, 1) for v in relays):
+        return False, "invalid_relay_bit"
+    return True, "ok"
+
+
 def validate_telemetry_payload(
     payload: Any,
     expected_device: dict[str, Any],
     schema_row: dict[str, Any],
 ) -> TelemetryValidationResult:
-    """Validate telemetry JSON against the authenticated device and schema definition.
-
-    Numeric sensor fields equal to -1 are treated as sensor-fault sentinels:
-    they are excluded from normalized telemetry (never routed to InfluxDB/SQLite)
-    and reported in `faulty_sensors` so the gateway can raise a UI/cloud alert.
-    """
+    """Validate telemetry/status JSON against the authenticated device and schema definition."""
     if not isinstance(payload, dict):
         return TelemetryValidationResult(ok=False, reason="payload_not_object")
 
@@ -217,11 +241,15 @@ def validate_telemetry_payload(
 
     if payload.get("device_id") != expected_device["device_id"]:
         return TelemetryValidationResult(ok=False, reason="device_id_mismatch")
-    if payload.get("device_type") != expected_device["device_type"]:
+
+    exp_type = expected_device["device_type"]
+    allowed_types = ALLOWED_TELEMETRY_DEVICE_TYPES.get(exp_type, {exp_type})
+    if payload.get("device_type") not in allowed_types:
         return TelemetryValidationResult(ok=False, reason="device_type_mismatch")
 
     field_specs: dict[str, dict[str, Any]] = schema_row.get("field_specs", {})
     faulty_sensors: list[str] = []
+    has_numeric_sensor_fields = any(spec.get("type") == "number" for spec in field_specs.values())
     valid_measurement_count = 0
     normalized: dict[str, Any] = {}
 
@@ -237,9 +265,12 @@ def validate_telemetry_payload(
             return TelemetryValidationResult(ok=False, reason=f"invalid_field:{field_name}")
         if spec.get("type") == "number":
             valid_measurement_count += 1
+        elif spec.get("type") == "bit_array":
+            for idx, state in enumerate(val, start=1):
+                normalized[f"relay_{idx}"] = state
         normalized[field_name] = val
 
-    if valid_measurement_count == 0:
+    if has_numeric_sensor_fields and valid_measurement_count == 0:
         return TelemetryValidationResult(
             ok=True,
             reason="all_sensors_faulty",

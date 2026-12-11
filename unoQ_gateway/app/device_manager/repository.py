@@ -30,6 +30,22 @@ SENSOR_FIELD_SPECS: dict[str, dict[str, Any]] = {
     "distance": {"type": "number", "min": 0.0, "max": 100000.0},
 }
 
+RELAY_4CH_REQUIRED_FIELDS = (
+    "device_id",
+    "device_type",
+    "device_location",
+    "timestamp",
+    "relay_status",
+)
+
+RELAY_4CH_FIELD_SPECS: dict[str, dict[str, Any]] = {
+    "device_id": {"type": "str", "min_len": 1},
+    "device_type": {"type": "str", "min_len": 1},
+    "device_location": {"type": "str", "min_len": 1},
+    "timestamp": {"type": "int", "min": 0},
+    "relay_status": {"type": "bit_array", "length": 4},
+}
+
 
 def utc_now_iso() -> str:
     """Return current UTC ISO-8601 timestamp string."""
@@ -56,7 +72,7 @@ class GatewayDatabase:
             conn.close()
 
     def initialize(self, default_zone: str, default_subzone: str, default_location: str) -> None:
-        """Create schema tables and seed initial sensor rule/schema and location defaults."""
+        """Create schema tables and seed sensor & 4ch_relay_module rules/schemas and defaults."""
         now = utc_now_iso()
         with self._connect() as conn:
             conn.executescript(
@@ -70,6 +86,7 @@ class GatewayDatabase:
                     rule_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT UNIQUE NOT NULL,
                     device_type TEXT UNIQUE NOT NULL,
+                    id_prefix TEXT NOT NULL DEFAULT '',
                     id_regex TEXT NOT NULL,
                     schema_name TEXT NOT NULL,
                     enabled INTEGER NOT NULL DEFAULT 1,
@@ -132,6 +149,12 @@ class GatewayDatabase:
                 """
             )
 
+            # Safe migration for existing DBs created before id_prefix column existed
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(device_id_rules)").fetchall()}
+            if "id_prefix" not in cols:
+                conn.execute("ALTER TABLE device_id_rules ADD COLUMN id_prefix TEXT NOT NULL DEFAULT ''")
+                conn.execute("UPDATE device_id_rules SET id_prefix = 'sensor_' WHERE device_type = 'sensor'")
+
             conn.execute(
                 """
                 INSERT INTO gateway_metadata (key, value)
@@ -155,14 +178,43 @@ class GatewayDatabase:
                     now,
                 ),
             )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO payload_schemas
+                    (schema_name, device_type, required_fields_json, field_specs_json, enabled, created_utc)
+                VALUES (?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    "4ch_relay_module",
+                    "relay_module",
+                    json.dumps(list(RELAY_4CH_REQUIRED_FIELDS)),
+                    json.dumps(RELAY_4CH_FIELD_SPECS),
+                    now,
+                ),
+            )
 
             conn.execute(
                 """
                 INSERT OR IGNORE INTO device_id_rules
-                    (name, device_type, id_regex, schema_name, enabled, created_utc)
-                VALUES (?, ?, ?, ?, 1, ?)
+                    (name, device_type, id_prefix, id_regex, schema_name, enabled, created_utc)
+                VALUES (?, ?, ?, ?, ?, 1, ?)
                 """,
-                ("esp32_sensor_mac", "sensor", r"^sensor_[0-9a-f]{12}$", "sensor_v1", now),
+                ("esp32_sensor_mac", "sensor", "sensor_", r"^sensor_[0-9a-f]{12}$", "sensor_v1", now),
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO device_id_rules
+                    (name, device_type, id_prefix, id_regex, schema_name, enabled, created_utc)
+                VALUES (?, ?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    "esp_4ch_relay_mac",
+                    "relay_module",
+                    "4ch_relay_v1_",
+                    r"^4ch_relay_v1_[0-9a-f]{12}$",
+                    "4ch_relay_module",
+                    now,
+                ),
             )
 
             for k, v in (("zone", default_zone), ("subzone", default_subzone), ("location", default_location)):

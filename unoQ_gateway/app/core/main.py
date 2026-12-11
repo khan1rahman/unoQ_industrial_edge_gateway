@@ -39,7 +39,7 @@ class GatewaySettings:
     mqtt_port: int
     mqtt_username: str
     mqtt_password: str
-    factory_onboarding_token: str
+    factory_tokens_by_type: dict[str, str]
     influxdb_url: str
     sqlite_db_path: Path
 
@@ -89,7 +89,10 @@ def load_settings() -> GatewaySettings:
         mqtt_port=int(os.getenv("MQTT_BROKER_PORT", deps.get("mqtt_port", 1883))),
         mqtt_username=os.getenv("MQTT_BROKER_USERNAME", ""),
         mqtt_password=os.getenv("MQTT_BROKER_PASSWORD", ""),
-        factory_onboarding_token=os.getenv("FACTORY_ONBOARDING_TOKEN", ""),
+        factory_tokens_by_type={
+            "sensor": os.getenv("FACTORY_ONBOARDING_TOKEN", "").strip(),
+            "relay_module": os.getenv("FACTORY_ONBOARDING_TOKEN_RELAY", "").strip(),
+        },
         influxdb_url=os.getenv("INFLUXDB_URL", str(deps.get("influxdb_url", "http://influxdb:8086"))),
         sqlite_db_path=Path(os.getenv("SQLITE_DB_PATH", "/var/lib/unoq_gateway/gateway.db")),
     )
@@ -175,6 +178,30 @@ def start_http_server(
                     return
                 self._send_json(200, {"status": "denied", "device_id": device_id, "mac_id": removed["mac_id"]})
                 return
+
+            if self.path.startswith("/devices/") and self.path.endswith("/cmd"):
+                device_id = self.path[len("/devices/") : -len("/cmd")].strip("/")
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    length = 0
+                raw_body = self.rfile.read(max(0, length))
+                try:
+                    body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._send_json(400, {"error": "invalid_json"})
+                    return
+                if not isinstance(body, dict):
+                    self._send_json(400, {"error": "payload_must_be_json_object"})
+                    return
+                ok, reason = gatekeeper.publish_device_command(device_id, body)
+                if not ok:
+                    code = 404 if reason == "device_not_found" else (503 if reason == "mqtt_not_connected" else 400)
+                    self._send_json(code, {"error": reason, "device_id": device_id})
+                    return
+                self._send_json(200, {"status": "published", "device_id": device_id, "command": body})
+                return
+
             self._send_json(404, {"error": "not_found"})
 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
@@ -209,7 +236,7 @@ def main() -> int:
             mqtt_port=settings.mqtt_port,
             mqtt_username=settings.mqtt_username,
             mqtt_password=settings.mqtt_password,
-            factory_onboarding_token=settings.factory_onboarding_token,
+            factory_tokens_by_type=settings.factory_tokens_by_type,
             onboarding_request_topic=settings.onboarding_request_topic,
             onboarding_status_topic=settings.onboarding_status_topic,
             topic_prefix=settings.topic_prefix,

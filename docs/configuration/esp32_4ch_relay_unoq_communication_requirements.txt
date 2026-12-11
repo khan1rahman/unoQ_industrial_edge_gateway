@@ -1,0 +1,243 @@
+================================================================================
+ESP32 / ESP12F 4-CH RELAY FIRMWARE REQUIREMENTS FOR UNO Q EDGE GATEWAY
+================================================================================
+Target Device   : 4-Channel Relay Module (ESP32 or ESP8266/ESP12F, Arduino/PIO)
+Target Server   : Arduino UNO Q Edge Gateway (192.168.68.129)
+Scope           : "relay_module" ("4ch_relay_module" schema) with TLS,
+                  Dynamic Security onboarding, NVS/Flash persistence,
+                  shared persistent LWT (unoq_gateway/status/devices),
+                  heartbeat, uplink relay_status, and downlink relay commands.
+================================================================================
+
+1. TRANSPORT, TLS & TIME SYNCHRONIZATION
+--------------------------------------------------------------------------------
+1.1 Broker Endpoint
+    - Host     : 192.168.68.129
+    - Port     : 8883 (MQTTS over TLS; plaintext port 1883 is NOT exposed on LAN)
+    - Protocol : MQTT v3.1.1 over TLS 1.2 (Mosquitto accepts TLS 1.2 & TLS 1.3)
+
+1.2 Server-Only TLS Verification (No Mutual TLS)
+    - Embed ca.crt retrieved from UNO Q:
+        /home/arduino/unoq_edge_gateway/unoQ_docker/mosquitto/unoq_mosquitto_certs/ca.crt
+    - ESP32 (WiFiClientSecure): call setCACert(MQTT_CA_CERT). Do NOT call
+      setInsecure(). If using Arduino-ESP32 mbedTLS 2.x, connect to IP
+      192.168.68.129 while passing DNS SAN "unoq_mosquitto" for hostname
+      verification (both IP:192.168.68.129 and DNS:unoq_mosquitto are in SAN).
+    - ESP8266 / ESP12F (BearSSL::WiFiClientSecure): load BearSSL::X509List
+      with ca.crt and call setTrustAnchors(&cert). Do NOT call setInsecure().
+    - Do NOT configure client certificates (Mosquitto uses require_certificate false).
+
+1.3 NTP Time Synchronization
+    - Devices boot at epoch 0 (1970-01-01). TLS certificate date verification
+      and telemetry timestamps require valid UTC time before connecting to MQTT.
+    - Synchronize via configTime(...) after Wi-Fi connects and wait until
+      time(nullptr) >= 1700000000 before starting any MQTT/TLS connection.
+
+
+2. LIBRARIES, STACKS & MQTT BUFFER SIZES
+--------------------------------------------------------------------------------
+2.1 PlatformIO Dependencies
+    - knolleary/PubSubClient@^2.8
+    - bblanchon/ArduinoJson@^7 (for parsing onboarding confirmation JSON
+      and downlink {"relays":[...]} command payloads)
+    - ESP32 built-ins : WiFi.h, WiFiClientSecure.h, Preferences.h, esp_mac.h, time.h
+    - ESP12F built-ins: ESP8266WiFi.h, WiFiClientSecure.h, LittleFS.h (or EEPROM),
+                        time.h
+
+2.2 Required Buffer Sizes
+    - Onboarding confirmation JSON (~460-540 bytes) exceeds PubSubClient's
+      default 256-byte buffer.
+    - Set PubSubClient::setBufferSize(1024) (minimum >= 1024 bytes).
+    - Internal topic/payload buffers:
+        MQTT_TOPIC_MAX_LEN   >= 128U
+        MQTT_PAYLOAD_MAX_LEN >= 768U
+
+2.3 FreeRTOS Stack / Heap Considerations
+    - ESP32:
+        MQTT_SUB_TASK_STACK_SIZE >= 8192U (10240U recommended with ArduinoJson)
+        MQTT_PUB_TASK_STACK_SIZE >= 6144U
+    - ESP12F (single-core, limited RAM): keep TLS buffer sizes minimal
+      (setBufferSizes(1024, 1024) on BearSSL if supported by broker) and avoid
+      large dynamic String allocations in loops.
+
+
+3. DEVICE IDENTITY & CREDENTIALS
+--------------------------------------------------------------------------------
+3.1 Hardware MAC & Device ID Derivation
+    - Read factory Wi-Fi STA MAC:
+        - ESP32 : esp_read_mac(mac, ESP_MAC_WIFI_STA)
+        - ESP12F: WiFi.macAddress(mac)
+    - Normalize mac_id (e.g., "aa:bb:cc:dd:ee:ff" or "aabbccddeeff").
+    - Format device_id strictly as:
+        4ch_relay_v1_<12_lowercase_hex_mac>
+        (example: "4ch_relay_v1_aabbccddeeff")
+    - Regex enforced by UNO Q gateway SQLite rules:
+        ^4ch_relay_v1_[0-9a-f]{12}$
+    - Gateway verifies device_id == "4ch_relay_v1_" + normalized(mac_id).
+      Any mismatch causes immediate rejection and MAC blacklisting.
+
+3.2 Bootstrap Onboarding Secrets (Retrieve from UNO Q, Never Commit to Git)
+    - On UNO Q, inspect:
+        cat /home/arduino/unoq_edge_gateway/secrets/esp32_relay_onboarding.env
+    - Configure in local non-committed credentials.h:
+        MQTT_ONBOARDING_USERNAME = "esp32_device_relay"
+        MQTT_ONBOARDING_PASSWORD = "<from esp32_relay_onboarding.env>"
+        FACTORY_ONBOARDING_TOKEN = "<from esp32_relay_onboarding.env>"
+    - Note: The relay factory token is DISTINCT from the sensor factory token.
+      Using the sensor token for a relay_module will be denied with
+      reason="invalid_factory_token".
+
+
+4. NON-VOLATILE STORAGE (NVS / LittleFS)
+--------------------------------------------------------------------------------
+4.1 Persisted Provisioning Keys (Namespace: "unoq_cfg")
+    - Persist after successful onboarding (Preferences.h on ESP32, LittleFS JSON
+      on ESP12F):
+        provisioned   (bool)
+        mqtt_user     (String: assigned username, e.g. 4ch_relay_v1_<mac>)
+        mqtt_pass     (String: 32-char per-device MQTT password)
+        t_heartbeat   (String: assigned heartbeat topic)
+        t_status      (String: assigned shared LWT/status topic)
+        t_uplink      (String: assigned telemetry/status uplink topic)
+        t_downlink    (String: assigned command downlink topic)
+        hb_timeout_s  (uint32_t: gateway heartbeat timeout in seconds)
+
+4.2 Boot Mode Selection & Safe Relay Startup State
+    - Initialize all 4 relay GPIOs to OFF ([0, 0, 0, 0]) before connecting to
+      Wi-Fi/MQTT (account for active-LOW vs active-HIGH relay optocouplers).
+    - On boot: if persisted config has provisioned == true and all strings are
+      non-empty, enter OPERATIONAL mode directly without re-onboarding.
+    - Otherwise, enter PROVISIONING (Onboarding) mode.
+    - Provide a local factory reset mechanism (e.g., BOOT button held 3s or
+      serial "FACTORY_RESET") to clear stored provisioning when needed.
+
+
+5. TWO-PHASE MQTT LIFECYCLE
+--------------------------------------------------------------------------------
+5.1 Phase A: PROVISIONING (Onboarding) Mode
+    - Connect over TLS (8883) with:
+        client_id = device_id   ("4ch_relay_v1_<12_hex_mac>")
+        username  = MQTT_ONBOARDING_USERNAME ("esp32_device_relay")
+        password  = MQTT_ONBOARDING_PASSWORD
+        LWT       = NONE (DO NOT set a Will/LWT during onboarding! Mosquitto
+                    Dynamic Security role_onboarding_relay blocks publishing to
+                    any topic except unoq_gateway/request/onboarding/, so setting
+                    an LWT causes CONNECT to fail with rc=5 Not authorized.)
+    - Subscribe (QoS 1) to:
+        unoq_gateway/status/onboarding
+    - Publish (retain=false) onboarding request JSON to:
+        unoq_gateway/request/onboarding/
+      Exact required payload:
+        {
+          "device_id": "4ch_relay_v1_<12_hex_mac>",
+          "device_type": "relay_module",
+          "payload_schema": "4ch_relay_module",
+          "mac_id": "<aa:bb:cc:dd:ee:ff>",
+          "factory_token": "<FACTORY_ONBOARDING_TOKEN>"
+        }
+    - Handle messages arriving on unoq_gateway/status/onboarding:
+        - Parse JSON with ArduinoJson.
+        - Ignore messages where doc["device_id"] != my_device_id (shared topic).
+        - If doc["status"] == "denied":
+            Log doc["reason"]; stop onboarding loop and enter backoff/error
+            state because UNO Q has recorded mac_id in SQLite denied_devices.
+        - If doc["status"] == "authenticated":
+            Read doc["mqtt_username"], doc["mqtt_password"],
+            doc["heartbeat_timeout_sec"], and doc["topics"]:
+              topics.heartbeat
+              topics.lwt        (or topics.status; both equal unoq_gateway/status/devices)
+              topics.uplink
+              topics.downlink
+            Persist all values to NVS/LittleFS, set provisioned = true,
+            disconnect onboarding session, and switch to OPERATIONAL mode.
+
+5.2 Phase B: OPERATIONAL Mode
+    - Connect over TLS (8883) with:
+        client_id = device_id   ("4ch_relay_v1_<12_hex_mac>")
+        username  = saved mqtt_user
+        password  = saved mqtt_pass
+        LWT topic = saved topics.lwt  ("unoq_gateway/status/devices")
+        LWT QoS   = 1, retain = true
+        LWT msg   = {"device_id":"4ch_relay_v1_<12_hex_mac>","status":"offline"}
+    - Immediately after successful connect:
+        1) Publish retained online status (QoS 1, retain=true) to saved topics.lwt:
+             {"device_id":"4ch_relay_v1_<12_hex_mac>","status":"online"}
+        2) Subscribe (QoS 1) ONLY to saved topics.downlink.
+        3) Publish initial heartbeat and initial relay_status uplink.
+    - Do NOT publish or subscribe to any other device's topics; Mosquitto
+      Dynamic Security strictly restricts each device to its assigned topics.
+    - If OPERATIONAL connect() fails with rc=5 (Not authorized), the device may
+      have been revoked in UNO Q; log error and enter backoff (do not flood).
+
+
+6. OPERATIONAL MESSAGING CONTRACTS
+--------------------------------------------------------------------------------
+Gateway default topic hierarchy (always use topics returned in onboarding):
+  Heartbeat : unoq_gateway/<zone>/<subzone>/<location>/heartbeat/relay_module/<device_id>
+  Shared LWT: unoq_gateway/status/devices
+  Uplink    : unoq_gateway/<zone>/<subzone>/<location>/telemetry/relay_module/<device_id>
+  Downlink  : unoq_gateway/<zone>/<subzone>/<location>/cmd/relay_module/<device_id>
+
+6.1 Shared Persistent LWT Topic (All Devices)
+    - Topic   : saved topics.lwt ("unoq_gateway/status/devices")
+    - Retain  : true (persistent), QoS: 1
+    - Online  : {"device_id":"4ch_relay_v1_<12_hex_mac>","status":"online"}
+    - Offline : {"device_id":"4ch_relay_v1_<12_hex_mac>","status":"offline"}
+      (configured as MQTT Will/LWT so Mosquitto publishes it automatically
+      on unexpected disconnect)
+
+6.2 Heartbeat (Publish every 20s-30s; must be < hb_timeout_s = 60s)
+    - Topic   : saved topics.heartbeat
+    - Retain  : false
+    - Payload : {"device_id":"4ch_relay_v1_<12_hex_mac>","timestamp":<unix_epoch_sec>}
+    - Gateway watchdog marks the device offline and publishes offline on
+      unoq_gateway/status/devices if no heartbeat arrives within 60s.
+
+6.3 Uplink Relay Status (4ch_relay_module schema)
+    - Topic   : saved topics.uplink
+    - Retain  : false
+    - Exact required JSON payload:
+        {
+          "device_id": "4ch_relay_v1_<12_hex_mac>",
+          "device_type": "4ch_relay_module",
+          "device_location": "<non-empty location string, e.g. default>",
+          "timestamp": <unix_epoch_sec>,
+          "relay_status": [1, 0, 1, 0]
+        }
+    - Rules enforced by Python Gatekeeper:
+        - relay_status MUST be a JSON array of exactly 4 integers, each 0 or 1:
+            index 0 -> Relay 1 (1 = ON, 0 = OFF)
+            index 1 -> Relay 2 (1 = ON, 0 = OFF)
+            index 2 -> Relay 3 (1 = ON, 0 = OFF)
+            index 3 -> Relay 4 (1 = ON, 0 = OFF)
+        - Examples:
+            [0, 0, 0, 0] -> all relays OFF
+            [1, 1, 1, 1] -> all relays ON
+            [1, 0, 1, 0] -> Relay 1 & 3 ON; Relay 2 & 4 OFF
+            [0, 1, 0, 0] -> Only Relay 2 ON
+    - When to publish uplink status:
+        1) Once upon entering OPERATIONAL mode (initial state).
+        2) Immediately after executing any valid downlink command.
+        3) Periodically (e.g., every 30s) as state synchronization.
+
+6.4 Downlink Relay Commands
+    - Topic   : saved topics.downlink
+    - Expected JSON payload:
+        {
+          "relays": [1, 0, 1, 0]
+        }
+    - Firmware handling:
+        1) Parse JSON with ArduinoJson.
+        2) Validate doc["relays"] is a JSON array of size 4 and every element
+           is integer 0 or 1 (reject/ignore invalid payloads without crashing).
+        3) Drive GPIO outputs for Relay 1..4 according to relays[0..3].
+        4) Immediately publish the updated relay_status payload on topics.uplink
+           so UNO Q / Node-RED / InfluxDB reflect the confirmed hardware state.
+
+
+7. SECURITY & GIT HYGIENE
+--------------------------------------------------------------------------------
+- Never commit Wi-Fi passwords, MQTT_ONBOARDING_PASSWORD,
+  FACTORY_ONBOARDING_TOKEN, or NVS-dumped per-device passwords into Git.
+- Keep secrets in gitignored local headers (e.g., credentials.h).
+================================================================================

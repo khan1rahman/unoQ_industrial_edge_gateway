@@ -13,7 +13,11 @@ from typing import Any
 
 import paho.mqtt.client as mqtt
 
-from app.data_normalizer.validator import validate_onboarding_request, validate_telemetry_payload
+from app.data_normalizer.validator import (
+    validate_onboarding_request,
+    validate_relay_command,
+    validate_telemetry_payload,
+)
 from app.device_manager.repository import GatewayDatabase, utc_now_iso
 from app.protocol_manager.dynsec_client import DYNSEC_RESPONSE_TOPIC, DynsecClient
 
@@ -31,12 +35,13 @@ class GatekeeperConfig:
     mqtt_port: int
     mqtt_username: str
     mqtt_password: str
-    factory_onboarding_token: str
+    factory_tokens_by_type: dict[str, str]
     onboarding_request_topic: str
     onboarding_status_topic: str
     topic_prefix: str
     heartbeat_timeout_sec: int
     heartbeat_check_interval_sec: int
+    shared_lwt_topic: str = "unoq_gateway/status/devices"
 
 
 def generate_device_password(length: int = 32) -> str:
@@ -121,6 +126,7 @@ class MqttGatekeeper:
         subscriptions = [
             (DYNSEC_RESPONSE_TOPIC, 1),
             (self.config.onboarding_request_topic, 1),
+            (self.config.shared_lwt_topic, 1),
             (f"{prefix}/+/+/+/telemetry/+/+", 1),
             (f"{prefix}/+/+/+/heartbeat/+/+", 1),
             (f"{prefix}/+/+/+/status/+/+", 1),
@@ -166,6 +172,10 @@ class MqttGatekeeper:
             ).start()
             return
 
+        if msg.topic == self.config.shared_lwt_topic:
+            self._handle_shared_lwt_message(msg.payload)
+            return
+
         self._handle_operational_message(msg.topic, msg.payload)
 
     def _handle_onboarding_message(self, raw_payload: bytes) -> None:
@@ -180,7 +190,7 @@ class MqttGatekeeper:
             result = validate_onboarding_request(
                 payload=payload,
                 repo=self.repo,
-                expected_factory_token=self.config.factory_onboarding_token,
+                factory_tokens_by_type=self.config.factory_tokens_by_type,
             )
 
             if not result.ok:
@@ -226,7 +236,7 @@ class MqttGatekeeper:
             prefix = self.config.topic_prefix
 
             heartbeat_topic = f"{prefix}/{zone}/{subzone}/{location}/heartbeat/{result.device_type}/{result.device_id}"
-            status_topic = f"{prefix}/{zone}/{subzone}/{location}/status/{result.device_type}/{result.device_id}"
+            status_topic = self.config.shared_lwt_topic
             uplink_topic = f"{prefix}/{zone}/{subzone}/{location}/telemetry/{result.device_type}/{result.device_id}"
             downlink_topic = f"{prefix}/{zone}/{subzone}/{location}/cmd/{result.device_type}/{result.device_id}"
             validated_topic = f"{prefix}/validated/{result.device_id}/telemetry"
@@ -275,6 +285,7 @@ class MqttGatekeeper:
                 "topics": {
                     "heartbeat": heartbeat_topic,
                     "status": status_topic,
+                    "lwt": status_topic,
                     "uplink": uplink_topic,
                     "downlink": downlink_topic,
                 },
@@ -482,3 +493,41 @@ class MqttGatekeeper:
                 )
             self.repo.record_event("device_revoked", device_id, removed["mac_id"], reason)
             return removed
+
+    def _handle_shared_lwt_message(self, raw_payload: bytes) -> None:
+        """Process online/offline LWT status messages published on the shared devices LWT topic."""
+        try:
+            obj = json.loads(raw_payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return
+        if not isinstance(obj, dict):
+            return
+        device_id = obj.get("device_id")
+        if not isinstance(device_id, str) or not device_id.strip():
+            return
+        dev = self.repo.get_authenticated_device(device_id.strip())
+        if not dev:
+            return
+        self._process_status(dev, raw_payload)
+
+    def publish_device_command(self, device_id: str, command_payload: dict[str, Any]) -> tuple[bool, str]:
+        """Validate and publish a downlink command payload for an authenticated device."""
+        dev = self.repo.get_authenticated_device(device_id)
+        if not dev:
+            return False, "device_not_found"
+        if not self.is_connected:
+            return False, "mqtt_not_connected"
+
+        if dev["payload_schema"] == "4ch_relay_module":
+            ok, reason = validate_relay_command(command_payload)
+            if not ok:
+                return False, reason
+
+        self._client.publish(
+            dev["downlink_topic"],
+            payload=json.dumps(command_payload),
+            qos=1,
+            retain=False,
+        )
+        self.repo.record_event("command_dispatched", device_id, dev["mac_id"], json.dumps(command_payload))
+        return True, "published"
