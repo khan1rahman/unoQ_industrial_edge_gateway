@@ -14,7 +14,8 @@ import urllib.error
 import urllib.request
 
 ROUTER_SOCKET_PATH = os.getenv("ARDUINO_ROUTER_SOCKET", "/var/run/arduino-router.sock")
-GATEWAY_DEVICES_URL = os.getenv("GATEWAY_DEVICES_URL", "http://127.0.0.1:8090/devices")
+GATEWAY_DEVICES_URL = os.getenv("GATEWAY_DEVICES_URL", "")
+GATEWAY_PORT = int(os.getenv("GATEWAY_HOST_PORT", "8090"))
 POLL_INTERVAL_SEC = float(os.getenv("OLED_POLL_INTERVAL_SEC", "2.0"))
 NEW_DEVICE_BANNER_SEC = float(os.getenv("OLED_NEW_DEVICE_BANNER_SEC", "10.0"))
 ROTATE_DEVICE_SEC = float(os.getenv("OLED_ROTATE_DEVICE_SEC", "4.0"))
@@ -84,8 +85,8 @@ def _fit(text: str, width: int = 21) -> str:
     return text[:width]
 
 
-def get_wifi_line() -> str:
-    """Return concise Wi-Fi status line for the 128px OLED."""
+def get_wifi_ip() -> str | None:
+    """Return IPv4 address of wlan0 if up, else None."""
     try:
         res = subprocess.run(
             ["ip", "-4", "-o", "addr", "show", "wlan0"],
@@ -96,24 +97,37 @@ def get_wifi_line() -> str:
         if res.returncode == 0 and res.stdout.strip():
             for token in res.stdout.split():
                 if "/" in token and token.count(".") == 3:
-                    ip_addr = token.split("/", 1)[0]
-                    return _fit(f"WIFI:UP {ip_addr}")
+                    return token.split("/", 1)[0]
     except Exception:
         pass
-    return "WIFI: DOWN"
+    return None
 
 
-def fetch_devices() -> tuple[bool, list[dict]]:
+def get_wifi_line(wifi_ip: str | None) -> str:
+    """Return concise Wi-Fi status line for the 128px OLED."""
+    return _fit(f"WIFI:UP {wifi_ip}") if wifi_ip else "WIFI: DOWN"
+
+
+def fetch_devices(wifi_ip: str | None) -> tuple[bool, list[dict]]:
     """Fetch authenticated devices from unoq_gateway HTTP API."""
-    try:
-        with urllib.request.urlopen(GATEWAY_DEVICES_URL, timeout=2.0) as resp:
-            if resp.status != 200:
-                return False, []
-            data = json.loads(resp.read().decode("utf-8"))
-            devs = data.get("authenticated_devices", [])
-            return True, devs if isinstance(devs, list) else []
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
-        return False, []
+    urls: list[str] = []
+    if GATEWAY_DEVICES_URL:
+        urls.append(GATEWAY_DEVICES_URL)
+    else:
+        if wifi_ip:
+            urls.append(f"http://{wifi_ip}:{GATEWAY_PORT}/devices")
+        urls.append(f"http://127.0.0.1:{GATEWAY_PORT}/devices")
+
+    for url in urls:
+        try:
+            with urllib.request.urlopen(url, timeout=2.0) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    devs = data.get("authenticated_devices", [])
+                    return True, devs if isinstance(devs, list) else []
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+            continue
+    return False, []
 
 
 def build_oled_payload() -> str:
@@ -122,8 +136,9 @@ def build_oled_payload() -> str:
     global _device_cycle_idx, _last_rotate_at
 
     now = time.monotonic()
-    wifi_line = get_wifi_line()
-    gw_ok, devs = fetch_devices()
+    wifi_ip = get_wifi_ip()
+    wifi_line = get_wifi_line(wifi_ip)
+    gw_ok, devs = fetch_devices(wifi_ip)
 
     if not gw_ok:
         return "\n".join([wifi_line, "GW: OFFLINE", "Check unoq_gateway", "Port 8090 unreachable"])
