@@ -1,0 +1,101 @@
+================================================================================
+ESP32 MODBUS RTU SLAVE REQUIREMENTS FOR UNO Q EDGE GATEWAY
+================================================================================
+Target Slave  : ESP32 (Arduino / PlatformIO)
+Target Master : Arduino UNO Q STM32U585 (Serial1 on D0 RX / D1 TX, 3.3V logic)
+================================================================================
+
+1. PHYSICAL WIRING & ELECTRICAL RULES (3.3V LOGIC)
+--------------------------------------------------------------------------------
+1.1 Option A: Direct 3.3V UART TTL (Bench Testing)
+    - UNO Q D0 (RX)  <---  ESP32 UART TX (e.g. GPIO17 on Serial2)
+    - UNO Q D1 (TX)  --->  ESP32 UART RX (e.g. GPIO16 on Serial2)
+    - UNO Q GND      <-->  ESP32 GND
+    - Ensure config.h on UNO Q has MODBUS_USE_RS485 = false.
+    - IMPORTANT: Do NOT connect 5V UART signals to UNO Q D0/D1.
+
+1.2 Option B: RS485 Transceiver (3.3V MAX3485 / SP3485)
+    - UNO Q side:
+        D0 (RX)  <--- RO
+        D1 (TX)  ---> DI
+        D2       ---> DE + RE (tied together)
+        3.3V     ---> VCC
+        GND      ---> GND
+      Set MODBUS_USE_RS485 = true in unoQ_stm32_firmware/unoq_stm32_node/config.h.
+    - ESP32 side:
+        UART2 RX (GPIO16) <--- RO
+        UART2 TX (GPIO17) ---> DI
+        DE/RE GPIO (e.g. GPIO4) ---> DE + RE
+        3.3V ---> VCC, GND ---> GND
+    - Bus wiring: A <-> A, B <-> B (add 120-ohm termination on long runs).
+    - Do NOT share ESP32 Serial0 (USB log port) with Modbus; always use Serial2.
+
+
+2. SERIAL & MODBUS RTU PARAMETERS
+--------------------------------------------------------------------------------
+- Protocol   : Modbus RTU (binary, CRC-16/Modbus poly 0xA001, LSB-first)
+- Baud Rate  : 9600 bps (must match MODBUS_BAUD in UNO Q config.h)
+- Framing    : 8N1 (8 data bits, No parity, 1 stop bit)
+- Slave ID   : 1 (configurable 1..247)
+- Turnaround : Respond within <= 100 ms (UNO Q master timeout is 250 ms).
+
+
+3. RECOMMENDED ESP32 LIBRARY
+--------------------------------------------------------------------------------
+- emelianov/modbus-esp8266 (PlatformIO: emelianov/modbus-esp8266@^4.1.0)
+  using ModbusRTU mb; on HardwareSerial (Serial2).
+- Example initialization on ESP32:
+    Serial2.begin(9600, SERIAL_8N1, RX_PIN, TX_PIN);
+    mb.begin(&Serial2);          // or mb.begin(&Serial2, DE_RE_PIN) for RS485
+    mb.slave(1);                 // Slave ID = 1
+    // Call mb.task() frequently inside loop() without blocking delays!
+
+
+4. SUPPORTED MODBUS FUNCTION CODES & REGISTER MAP
+--------------------------------------------------------------------------------
+The UNO Q STM32 Master supports:
+  - FC01 : Read Coils
+  - FC03 : Read Holding Registers
+  - FC04 : Read Input Registers
+  - FC05 : Write Single Coil
+  - FC06 : Write Single Register
+
+Recommended starting register/coil map on ESP32 Slave (Slave ID 1):
+
+4.1 Holding Registers (FC03 Read / FC06 Write) — 16-bit unsigned integers
+    - Address 0 : Sensor / Demo Value 0 (e.g. temperature * 10, e.g. 265 = 26.5C)
+    - Address 1 : Sensor / Demo Value 1 (e.g. humidity * 10, e.g. 620 = 62.0%)
+    - Address 2 : Sensor / Demo Value 2 (e.g. distance in mm)
+    - Address 3 : Writable Setpoint / Command Register (tested via FC06)
+
+4.2 Input Registers (FC04 Read-Only) — 16-bit unsigned integers
+    - Address 0 : ESP32 Uptime (seconds mod 65535)
+    - Address 1 : Diagnostics / Status word
+
+4.3 Coils (FC01 Read / FC05 Write) — 1-bit boolean (0 / 1)
+    - Address 0 : Coil 0 (e.g. onboard LED or Relay 1)
+    - Address 1 : Coil 1 (e.g. Relay 2)
+    - Address 2 : Coil 2 (e.g. Relay 3)
+    - Address 3 : Coil 3 (e.g. Relay 4)
+
+
+5. FIRMWARE DESIGN RULES FOR RELIABLE MODBUS SLAVE
+--------------------------------------------------------------------------------
+- Keep loop() non-blocking (use millis() timers instead of delay() >= 20 ms)
+  so mb.task() services incoming Modbus frames immediately.
+- Add callback hooks (onSet) on Coils 0..3 and Holding Register 3 so writes
+  from UNO Q immediately update GPIO / hardware state and log to Serial0.
+- Handle Zephyr boot noise safely: UNO Q STM32 D0/D1 may emit brief boot
+  text on reset; standard Modbus RTU CRC validation automatically discards
+  non-Modbus bytes.
+
+
+6. VERIFICATION AGAINST UNO Q
+--------------------------------------------------------------------------------
+Once flashed on ESP32 and wired to UNO Q (D0/D1/GND):
+  sudo python3 /home/arduino/unoq_edge_gateway/unoQ_stm32_firmware/python/modbus_bridge.py read-holding 1 0 4
+  sudo python3 /home/arduino/unoq_edge_gateway/unoQ_stm32_firmware/python/modbus_bridge.py write-reg    1 3 42
+  sudo python3 /home/arduino/unoq_edge_gateway/unoQ_stm32_firmware/python/modbus_bridge.py write-coil   1 0 1
+  sudo python3 /home/arduino/unoq_edge_gateway/unoQ_stm32_firmware/python/modbus_bridge.py read-coils   1 0 4
+Expected output starts with "OK,...".
+================================================================================
