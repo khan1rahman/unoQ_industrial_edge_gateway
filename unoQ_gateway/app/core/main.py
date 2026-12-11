@@ -167,7 +167,27 @@ def start_http_server(
                 )
                 return
 
+            if self.path == "/modbus/commands":
+                self._send_json(200, {"commands": gatekeeper.pop_modbus_commands()})
+                return
+
             self._send_json(404, {"error": "not_found"})
+
+        def _read_json_body(self) -> dict | None:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            raw_body = self.rfile.read(max(0, length))
+            try:
+                body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"error": "invalid_json"})
+                return None
+            if not isinstance(body, dict):
+                self._send_json(400, {"error": "payload_must_be_json_object"})
+                return None
+            return body
 
         def do_POST(self) -> None:  # noqa: N802
             if self.path.startswith("/devices/") and self.path.endswith("/deny"):
@@ -181,25 +201,27 @@ def start_http_server(
 
             if self.path.startswith("/devices/") and self.path.endswith("/cmd"):
                 device_id = self.path[len("/devices/") : -len("/cmd")].strip("/")
-                try:
-                    length = int(self.headers.get("Content-Length", "0"))
-                except ValueError:
-                    length = 0
-                raw_body = self.rfile.read(max(0, length))
-                try:
-                    body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    self._send_json(400, {"error": "invalid_json"})
-                    return
-                if not isinstance(body, dict):
-                    self._send_json(400, {"error": "payload_must_be_json_object"})
+                body = self._read_json_body()
+                if body is None:
                     return
                 ok, reason = gatekeeper.publish_device_command(device_id, body)
                 if not ok:
                     code = 404 if reason == "device_not_found" else (503 if reason == "mqtt_not_connected" else 400)
                     self._send_json(code, {"error": reason, "device_id": device_id})
                     return
-                self._send_json(200, {"status": "published", "device_id": device_id, "command": body})
+                self._send_json(200, {"status": reason, "device_id": device_id, "command": body})
+                return
+
+            if self.path == "/modbus/telemetry":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                slave_id = int(body.get("slave_id", 1))
+                ok = bool(body.get("ok", False))
+                telemetry = body.get("telemetry") if isinstance(body.get("telemetry"), dict) else None
+                error = str(body.get("error", ""))
+                res = gatekeeper.ingest_modbus_telemetry(slave_id=slave_id, ok=ok, telemetry=telemetry, error=error)
+                self._send_json(200, res)
                 return
 
             self._send_json(404, {"error": "not_found"})

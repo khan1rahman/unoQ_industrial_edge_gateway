@@ -1,0 +1,17 @@
+[Unit]
+Description=UNO Q Edge Gateway Modbus RTU Poller
+After=network-online.target docker.service arduino-router.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/arduino/unoq_edge_gateway/unoQ_stm32_firmware/python
+ExecStart=/usr/bin/python3 -u /home/arduino/unoq_edge_gateway/unoQ_stm32_firmware/python/modbus_gateway_poller.py
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

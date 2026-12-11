@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.data_normalizer.validator import (  # noqa: E402
     normalize_mac,
+    validate_modbus_command,
     validate_onboarding_request,
     validate_relay_command,
     validate_telemetry_payload,
@@ -288,6 +289,13 @@ class TestGatewayGatekeeper(unittest.TestCase):
         for bad_cmd in ({}, {"relay5": "on"}, {"relay1": "toggle"}, {"relays": [1, 0, 1, 0]}):
             cmd_bad, _ = validate_relay_command(bad_cmd)
             self.assertFalse(cmd_bad)
+
+    def test_modbus_command_validation(self) -> None:
+        self.assertTrue(validate_modbus_command({"coil0": "on"})[0])
+        self.assertTrue(validate_modbus_command({"coil2": "off", "setpoint": 42})[0])
+        self.assertTrue(validate_modbus_command({"reg3": 100})[0])
+        for bad in ({}, {"coil5": "on"}, {"coil0": "toggle"}, {"setpoint": -1}, {"setpoint": 70000}):
+            self.assertFalse(validate_modbus_command(bad)[0])
 
 
 if __name__ == "__main__":

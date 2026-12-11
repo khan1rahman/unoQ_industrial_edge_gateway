@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
@@ -14,6 +15,7 @@ from typing import Any
 import paho.mqtt.client as mqtt
 
 from app.data_normalizer.validator import (
+    validate_modbus_command,
     validate_onboarding_request,
     validate_relay_command,
     validate_telemetry_payload,
@@ -60,6 +62,8 @@ class MqttGatekeeper:
         self._worker_lock = threading.Lock()
         self._faults_lock = threading.Lock()
         self._active_sensor_faults: dict[str, list[str]] = {}
+        self._modbus_cmd_lock = threading.Lock()
+        self._modbus_cmd_queue: deque[dict[str, Any]] = deque(maxlen=64)
         self._watchdog_thread: threading.Thread | None = None
 
         self._client = mqtt.Client(
@@ -130,6 +134,7 @@ class MqttGatekeeper:
             (f"{prefix}/+/+/+/telemetry/+/+", 1),
             (f"{prefix}/+/+/+/heartbeat/+/+", 1),
             (f"{prefix}/+/+/+/status/+/+", 1),
+            (f"{prefix}/+/+/+/cmd/modbus/+", 1),
         ]
         client.subscribe(subscriptions)
         self.connected_event.set()
@@ -174,6 +179,10 @@ class MqttGatekeeper:
 
         if msg.topic == self.config.shared_lwt_topic:
             self._handle_shared_lwt_message(msg.payload)
+            return
+
+        if "/cmd/modbus/" in msg.topic:
+            self._handle_mqtt_modbus_cmd(msg.topic, msg.payload)
             return
 
         self._handle_operational_message(msg.topic, msg.payload)
@@ -519,6 +528,26 @@ class MqttGatekeeper:
             return False, "mqtt_not_connected"
 
         payload_to_send = command_payload
+        if dev["device_type"] == "modbus_rtu":
+            ok, reason = validate_modbus_command(command_payload)
+            if not ok:
+                return False, reason
+            normalized_cmd: dict[str, Any] = {}
+            for k, v in command_payload.items():
+                normalized_cmd[k] = v.strip().lower() if isinstance(v, str) else v
+            slave_id = 1
+            if device_id.startswith("modbus_slave_"):
+                try:
+                    slave_id = int(device_id.split("_")[-1])
+                except ValueError:
+                    slave_id = 1
+            with self._modbus_cmd_lock:
+                self._modbus_cmd_queue.append(
+                    {"device_id": device_id, "slave_id": slave_id, "command": normalized_cmd}
+                )
+            self.repo.record_event("modbus_cmd_queued", device_id, dev["mac_id"], json.dumps(normalized_cmd))
+            return True, "queued"
+
         if dev["payload_schema"] == "4ch_relay_module":
             ok, reason = validate_relay_command(command_payload)
             if not ok:
@@ -533,3 +562,98 @@ class MqttGatekeeper:
         )
         self.repo.record_event("command_dispatched", device_id, dev["mac_id"], json.dumps(payload_to_send))
         return True, "published"
+
+    def _handle_mqtt_modbus_cmd(self, topic: str, raw_payload: bytes) -> None:
+        """Queue Modbus commands published over MQTT cmd/modbus/<device_id>."""
+        parts = topic.split("/")
+        if len(parts) != 7 or parts[4] != "cmd" or parts[5] != "modbus":
+            return
+        device_id = parts[6]
+        try:
+            cmd_obj = json.loads(raw_payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return
+        if isinstance(cmd_obj, dict):
+            self.publish_device_command(device_id, cmd_obj)
+
+    def pop_modbus_commands(self) -> list[dict[str, Any]]:
+        """Return and clear pending Modbus downlink commands for the host poller."""
+        with self._modbus_cmd_lock:
+            cmds = list(self._modbus_cmd_queue)
+            self._modbus_cmd_queue.clear()
+            return cmds
+
+    def ingest_modbus_telemetry(
+        self,
+        slave_id: int,
+        ok: bool,
+        telemetry: dict[str, Any] | None = None,
+        error: str = "",
+    ) -> dict[str, Any]:
+        """Record Modbus slave status/telemetry into SQLite, shared LWT, and validated MQTT."""
+        device_id = f"modbus_slave_{slave_id}"
+        mac_id = f"modbus_{slave_id:03d}"
+        defaults = self.repo.get_defaults()
+        zone = defaults["zone"]
+        subzone = defaults["subzone"]
+        location = defaults["location"]
+        prefix = self.config.topic_prefix
+
+        heartbeat_topic = f"{prefix}/{zone}/{subzone}/{location}/heartbeat/modbus/{device_id}"
+        status_topic = self.config.shared_lwt_topic
+        uplink_topic = f"{prefix}/{zone}/{subzone}/{location}/telemetry/modbus/{device_id}"
+        downlink_topic = f"{prefix}/{zone}/{subzone}/{location}/cmd/modbus/{device_id}"
+        validated_topic = f"{prefix}/validated/{device_id}/telemetry"
+
+        dev = self.repo.get_authenticated_device(device_id)
+        if not dev:
+            dev = self.repo.upsert_authenticated_device(
+                device_id=device_id,
+                mac_id=mac_id,
+                device_type="modbus_rtu",
+                payload_schema="modbus_slave_v1",
+                zone=zone,
+                subzone=subzone,
+                location=location,
+                heartbeat_topic=heartbeat_topic,
+                status_topic=status_topic,
+                uplink_topic=uplink_topic,
+                downlink_topic=downlink_topic,
+                validated_topic=validated_topic,
+            )
+            self.repo.record_event("modbus_device_registered", device_id, mac_id, f"slave_id={slave_id}")
+
+        if ok:
+            became_online, _ = self.repo.mark_heartbeat(device_id)
+            if became_online and self.is_connected:
+                self._client.publish(
+                    status_topic,
+                    payload=json.dumps({"device_id": device_id, "status": "online"}),
+                    qos=1,
+                    retain=True,
+                )
+            if isinstance(telemetry, dict) and self.is_connected:
+                enriched = {
+                    "device_id": device_id,
+                    "device_type": "modbus_rtu",
+                    "slave_id": slave_id,
+                    "zone": zone,
+                    "subzone": subzone,
+                    "location": location,
+                    "quality": "ok",
+                    **telemetry,
+                }
+                self._client.publish(validated_topic, payload=json.dumps(enriched), qos=1, retain=False)
+            return {"status": "online", "device_id": device_id}
+
+        if dev["connection_status"] != "offline":
+            self.repo.mark_status(device_id, "offline")
+            self.repo.record_event("modbus_poll_failed", device_id, mac_id, error or "poll_failed")
+            if self.is_connected:
+                self._client.publish(
+                    status_topic,
+                    payload=json.dumps({"device_id": device_id, "status": "offline", "reason": error or "poll_failed"}),
+                    qos=1,
+                    retain=True,
+                )
+        return {"status": "offline", "device_id": device_id, "error": error}

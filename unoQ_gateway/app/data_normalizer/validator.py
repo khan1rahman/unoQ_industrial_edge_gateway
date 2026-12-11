@@ -226,6 +226,24 @@ def validate_relay_command(payload: Any, expected_channels: int = 4) -> tuple[bo
     return True, "ok"
 
 
+def validate_modbus_command(payload: Any, expected_coils: int = 4) -> tuple[bool, str]:
+    """Validate downlink Modbus command: {'coil0': 'on'|'off', 'setpoint': 0..65535, 'reg3': 0..65535}."""
+    if not isinstance(payload, dict) or not payload:
+        return False, "command_must_be_non_empty_object"
+    coil_keys = {f"coil{i}" for i in range(expected_coils)}
+    reg_keys = {"setpoint", "reg3"}
+    for key, val in payload.items():
+        if key in coil_keys:
+            if not isinstance(val, str) or val.strip().lower() not in ("on", "off"):
+                return False, f"invalid_coil_state:{key}"
+        elif key in reg_keys:
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > 65535:
+                return False, f"invalid_register_value:{key}"
+        else:
+            return False, f"invalid_modbus_key:{key}"
+    return True, "ok"
+
+
 def validate_telemetry_payload(
     payload: Any,
     expected_device: dict[str, Any],

@@ -37,3 +37,17 @@ sudo python3 /home/arduino/unoq_edge_gateway/unoQ_stm32_firmware/python/modbus_b
 sudo python3 /home/arduino/unoq_edge_gateway/unoQ_stm32_firmware/python/modbus_bridge.py write-reg 1 0 123
 sudo python3 /home/arduino/unoq_edge_gateway/unoQ_stm32_firmware/python/modbus_bridge.py write-coil 1 0 1
 ```
+
+## Gateway Integration (`unoq-modbus-poller.service`)
+
+Enable the background Modbus poller on UNO Q so slave registers/coils flow into `unoq_gateway` → MQTT (`unoq_gateway/validated/modbus_slave_1/telemetry`) → Node-RED/InfluxDB, and `modbus_slave_1` appears on `/devices` and the SH1106 OLED:
+
+```bash
+bash /home/arduino/unoq_edge_gateway/unoQ_stm32_firmware/systemd/install_modbus_service.sh
+```
+
+Control coils or setpoint via HTTP (`8090`) or MQTT (`unoq_gateway/zone01/subzone01/default/cmd/modbus/modbus_slave_1`):
+```bash
+curl -X POST http://192.168.68.129:8090/devices/modbus_slave_1/cmd \
+  -H 'Content-Type: application/json' -d '{"coil0":"on","setpoint":55}'
+```
