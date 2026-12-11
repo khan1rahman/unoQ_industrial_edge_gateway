@@ -99,6 +99,10 @@ class LiveMqttHub:
                 self.latest_telemetry[dev_id] = data
             self._broadcast({"type": "telemetry", "device_id": dev_id, "data": data})
         elif msg.topic == "unoq_gateway/status/devices":
+            dev_id = str(data.get("device_id", ""))
+            if dev_id and str(data.get("status", "")).lower() == "offline":
+                with self._lock:
+                    self.latest_telemetry.pop(dev_id, None)
             self._broadcast({"type": "lwt", "data": data})
         elif msg.topic.startswith("unoq_gateway/alerts/"):
             self._broadcast({"type": "alert", "data": data})

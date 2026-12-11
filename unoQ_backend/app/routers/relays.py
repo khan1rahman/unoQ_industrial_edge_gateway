@@ -43,6 +43,12 @@ async def update_channel_config(device_id: str, channel_key: str, body: ChannelC
 
 @router.post("/{device_id}/cmd")
 async def trigger_relay(device_id: str, body: RelayCommandBody, request: Request) -> dict:
+    dev = request.app.state.db.get_device(device_id)
+    if not dev:
+        raise HTTPException(status_code=404, detail="device_not_found")
+    if dev.get("connection_status") != "online":
+        raise HTTPException(status_code=409, detail="device_offline")
+
     state = body.state.strip().lower()
     if state not in ("on", "off"):
         raise HTTPException(status_code=400, detail="state_must_be_on_or_off")
@@ -51,5 +57,4 @@ async def trigger_relay(device_id: str, body: RelayCommandBody, request: Request
         resp = await client.post(f"{gw}/devices/{device_id}/cmd", json={body.channel: state})
         if resp.status_code != 200:
             raise HTTPException(status_code=resp.status_code, detail=resp.text)
-        request.app.state.db.mark_channel_state(device_id, body.channel, state)
         return resp.json()

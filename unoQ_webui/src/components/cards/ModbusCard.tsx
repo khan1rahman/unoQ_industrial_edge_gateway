@@ -12,22 +12,23 @@ export function ModbusCard({ device, onRefresh }: { device: GatewayDevice; onRef
   const isOnline = device.connection_status === "online";
 
   async function toggleCoil(idx: number) {
-    const cur = Number(tel[`coil_${idx}`] || 0) === 1;
+    if (!isOnline) return;
+    const raw = tel[`coil_${idx}`];
+    const cur = typeof raw === "number" && raw === 1;
     await apiFetch(`/api/modbus/${encodeURIComponent(device.device_id)}/write`, {
       method: "POST",
       body: JSON.stringify({ target_type: "coil", key: `coil${idx}`, value: cur ? "off" : "on" }),
     });
-    onRefresh();
   }
 
   async function writeRegister() {
+    if (!isOnline) return;
     setBusy(true);
     try {
       await apiFetch(`/api/modbus/${encodeURIComponent(device.device_id)}/write`, {
         method: "POST",
         body: JSON.stringify({ target_type: "register", key: regKey, value: Number(regValue) }),
       });
-      onRefresh();
     } finally {
       setBusy(false);
     }
@@ -64,22 +65,27 @@ export function ModbusCard({ device, onRefresh }: { device: GatewayDevice; onRef
 
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 12 }}>
         {[0, 1, 2, 3].map((idx) => {
-          const on = Number(tel[`coil_${idx}`] || 0) === 1;
+          const raw = isOnline ? tel[`coil_${idx}`] : undefined;
+          const hasState = typeof raw === "number";
+          const on = hasState && raw === 1;
+          const label = hasState ? (on ? "ON" : "OFF") : "--";
           return (
             <button
               key={idx}
               className={`glass-btn relay-btn ${on ? "is-on" : ""}`}
+              disabled={!isOnline}
               onClick={() => toggleCoil(idx)}
+              title={!isOnline ? "Device is offline" : undefined}
             >
               <span>Coil {idx}</span>
-              <span style={{ fontSize: "0.75rem" }}>{on ? "ON" : "OFF"}</span>
+              <span style={{ fontSize: "0.75rem" }}>{label}</span>
             </button>
           );
         })}
       </div>
 
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto", gap: 8, marginTop: 14 }}>
-        <select className="glass-select" value={regKey} onChange={(e) => setRegKey(e.target.value)}>
+        <select className="glass-select" value={regKey} onChange={(e) => setRegKey(e.target.value)} disabled={!isOnline}>
           <option value="setpoint">Hreg 3 (Setpoint / VFD)</option>
           <option value="reg3">Register 3</option>
         </select>
@@ -89,9 +95,10 @@ export function ModbusCard({ device, onRefresh }: { device: GatewayDevice; onRef
           max={65535}
           className="glass-input"
           value={regValue}
+          disabled={!isOnline}
           onChange={(e) => setRegValue(e.target.value)}
         />
-        <button className="glass-btn primary" disabled={busy} onClick={writeRegister}>
+        <button className="glass-btn primary" disabled={!isOnline || busy} onClick={writeRegister}>
           Set Reg
         </button>
       </div>

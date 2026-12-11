@@ -17,6 +17,12 @@ class ModbusWriteBody(BaseModel):
 
 @router.post("/{device_id}/write")
 async def write_modbus_target(device_id: str, body: ModbusWriteBody, request: Request) -> dict:
+    dev = request.app.state.db.get_device(device_id)
+    if not dev:
+        raise HTTPException(status_code=404, detail="device_not_found")
+    if dev.get("connection_status") != "online":
+        raise HTTPException(status_code=409, detail="device_offline")
+
     gw = request.app.state.settings.gateway_http_url
     payload: dict[str, int | str]
     if body.target_type == "register":

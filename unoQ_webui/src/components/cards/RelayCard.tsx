@@ -11,21 +11,23 @@ export function RelayCard({ device, onRefresh }: { device: GatewayDevice; onRefr
   const isOnline = device.connection_status === "online";
   const channels = device.channels || [];
 
-  function isChannelOn(ch: ChannelConfig, idx: number): boolean {
+  function getLiveState(idx: number): "on" | "off" | null {
+    if (!isOnline) return null;
     const liveVal = tel[`relay_${idx + 1}`];
-    if (typeof liveVal === "number") return liveVal === 1;
-    return ch.last_state === "on";
+    if (typeof liveVal !== "number") return null;
+    return liveVal === 1 ? "on" : "off";
   }
 
   async function toggleChannel(ch: ChannelConfig, idx: number) {
-    const nextState = isChannelOn(ch, idx) ? "off" : "on";
+    if (!isOnline) return;
+    const cur = getLiveState(idx);
+    const nextState = cur === "on" ? "off" : "on";
     setBusyKey(ch.channel_key);
     try {
       await apiFetch(`/api/relays/${encodeURIComponent(device.device_id)}/cmd`, {
         method: "POST",
         body: JSON.stringify({ channel: ch.channel_key, state: nextState }),
       });
-      onRefresh();
     } finally {
       setBusyKey(null);
     }
@@ -68,16 +70,19 @@ export function RelayCard({ device, onRefresh }: { device: GatewayDevice; onRefr
 
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginTop: 14 }}>
         {channels.map((ch, idx) => {
-          const active = isChannelOn(ch, idx);
+          const liveState = getLiveState(idx);
+          const active = liveState === "on";
+          const label = liveState === "on" ? "ON" : liveState === "off" ? "OFF" : "--";
           return (
             <div key={ch.channel_key} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <button
                 className={`glass-btn relay-btn ${active ? "is-on" : ""}`}
-                disabled={busyKey === ch.channel_key}
+                disabled={!isOnline || busyKey === ch.channel_key}
                 onClick={() => toggleChannel(ch, idx)}
+                title={!isOnline ? "Device is offline" : undefined}
               >
                 <span>{ch.channel_name || ch.channel_key}</span>
-                <span style={{ fontSize: "0.75rem" }}>{active ? "ON" : "OFF"}</span>
+                <span style={{ fontSize: "0.75rem" }}>{label}</span>
               </button>
               <button
                 className="glass-btn"

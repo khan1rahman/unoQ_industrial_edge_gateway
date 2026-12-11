@@ -198,6 +198,14 @@ body {
   color: var(--mint-bright);
 }
 
+.glass-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+  color: var(--text-muted);
+}
+
 .glass-btn.primary {
   background: linear-gradient(135deg, rgba(62, 180, 137, 0.35), rgba(45, 212, 191, 0.2));
   border-color: var(--glass-border-strong);
