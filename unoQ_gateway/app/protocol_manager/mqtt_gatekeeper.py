@@ -44,6 +44,7 @@ class GatekeeperConfig:
     heartbeat_timeout_sec: int
     heartbeat_check_interval_sec: int
     shared_lwt_topic: str = "unoq_gateway/status/devices"
+    require_ui_approval: bool = False
 
 
 def generate_device_password(length: int = 32) -> str:
@@ -239,33 +240,38 @@ class MqttGatekeeper:
 
             assert result.device_id and result.mac_id and result.device_type and result.payload_schema
             defaults = self.repo.get_defaults()
-            zone = defaults["zone"]
-            subzone = defaults["subzone"]
-            location = defaults["location"]
-            prefix = self.config.topic_prefix
+            existing_auth = self.repo.get_authenticated_device(result.device_id)
+            pending_row = self.repo.get_pending_onboarding(result.device_id)
 
-            heartbeat_topic = f"{prefix}/{zone}/{subzone}/{location}/heartbeat/{result.device_type}/{result.device_id}"
-            status_topic = self.config.shared_lwt_topic
-            uplink_topic = f"{prefix}/{zone}/{subzone}/{location}/telemetry/{result.device_type}/{result.device_id}"
-            downlink_topic = f"{prefix}/{zone}/{subzone}/{location}/cmd/{result.device_type}/{result.device_id}"
-            validated_topic = f"{prefix}/validated/{result.device_id}/telemetry"
-
-            device_password = generate_device_password(32)
-            try:
-                self.dynsec.provision_device(
+            if self.config.require_ui_approval and not existing_auth and (not pending_row or pending_row["status"] != "approved"):
+                self.repo.upsert_pending_onboarding(
                     device_id=result.device_id,
-                    password=device_password,
-                    heartbeat_topic=heartbeat_topic,
-                    status_topic=status_topic,
-                    uplink_topic=uplink_topic,
-                    downlink_topic=downlink_topic,
+                    mac_id=result.mac_id,
+                    device_type=result.device_type,
+                    payload_schema=result.payload_schema,
                 )
-            except Exception as exc:
-                logger.error("Failed to provision Dynamic Security for %s: %s", result.device_id, exc)
-                self.repo.record_event("onboarding_error", result.device_id, result.mac_id, str(exc))
+                self.repo.record_event("onboarding_pending", result.device_id, result.mac_id, "awaiting_ui_approval")
+                logger.info("Onboarding pending UI approval for %s (mac=%s)", result.device_id, result.mac_id)
+                self._client.publish(
+                    f"{self.config.topic_prefix}/events/onboarding",
+                    payload=json.dumps(
+                        {
+                            "device_id": result.device_id,
+                            "mac_id": result.mac_id,
+                            "device_type": result.device_type,
+                            "payload_schema": result.payload_schema,
+                            "status": "pending",
+                        }
+                    ),
+                    qos=1,
+                    retain=False,
+                )
                 return
 
-            self.repo.upsert_authenticated_device(
+            zone = (pending_row.get("assigned_zone") if pending_row else None) or defaults["zone"]
+            subzone = (pending_row.get("assigned_subzone") if pending_row else None) or defaults["subzone"]
+            location = (pending_row.get("assigned_location") if pending_row else None) or defaults["location"]
+            self._provision_and_confirm_device(
                 device_id=result.device_id,
                 mac_id=result.mac_id,
                 device_type=result.device_type,
@@ -273,38 +279,151 @@ class MqttGatekeeper:
                 zone=zone,
                 subzone=subzone,
                 location=location,
+            )
+
+    def _provision_and_confirm_device(
+        self,
+        *,
+        device_id: str,
+        mac_id: str,
+        device_type: str,
+        payload_schema: str,
+        zone: str,
+        subzone: str,
+        location: str,
+    ) -> dict[str, Any] | None:
+        """Provision Dynamic Security credentials, persist authenticated device, and publish confirmation."""
+        prefix = self.config.topic_prefix
+        heartbeat_topic = f"{prefix}/{zone}/{subzone}/{location}/heartbeat/{device_type}/{device_id}"
+        status_topic = self.config.shared_lwt_topic
+        uplink_topic = f"{prefix}/{zone}/{subzone}/{location}/telemetry/{device_type}/{device_id}"
+        downlink_topic = f"{prefix}/{zone}/{subzone}/{location}/cmd/{device_type}/{device_id}"
+        validated_topic = f"{prefix}/validated/{device_id}/telemetry"
+
+        device_password = generate_device_password(32)
+        try:
+            self.dynsec.provision_device(
+                device_id=device_id,
+                password=device_password,
                 heartbeat_topic=heartbeat_topic,
                 status_topic=status_topic,
                 uplink_topic=uplink_topic,
                 downlink_topic=downlink_topic,
-                validated_topic=validated_topic,
             )
-            self.repo.record_event("onboarding_accepted", result.device_id, result.mac_id, "authenticated")
-            logger.info("Authenticated & provisioned device %s (mac=%s)", result.device_id, result.mac_id)
+        except Exception as exc:
+            logger.error("Failed to provision Dynamic Security for %s: %s", device_id, exc)
+            self.repo.record_event("onboarding_error", device_id, mac_id, str(exc))
+            return None
 
-            confirmation = {
-                "device_id": result.device_id,
-                "mac_id": result.mac_id,
-                "device_type": result.device_type,
-                "payload_schema": result.payload_schema,
-                "status": "authenticated",
-                "mqtt_username": result.device_id,
-                "mqtt_password": device_password,
-                "heartbeat_timeout_sec": self.config.heartbeat_timeout_sec,
-                "topics": {
-                    "heartbeat": heartbeat_topic,
-                    "status": status_topic,
-                    "lwt": status_topic,
-                    "uplink": uplink_topic,
-                    "downlink": downlink_topic,
-                },
-            }
+        row = self.repo.upsert_authenticated_device(
+            device_id=device_id,
+            mac_id=mac_id,
+            device_type=device_type,
+            payload_schema=payload_schema,
+            zone=zone,
+            subzone=subzone,
+            location=location,
+            heartbeat_topic=heartbeat_topic,
+            status_topic=status_topic,
+            uplink_topic=uplink_topic,
+            downlink_topic=downlink_topic,
+            validated_topic=validated_topic,
+        )
+        self.repo.record_event("onboarding_accepted", device_id, mac_id, "authenticated")
+        logger.info("Authenticated & provisioned device %s (mac=%s)", device_id, mac_id)
+
+        confirmation = {
+            "device_id": device_id,
+            "mac_id": mac_id,
+            "device_type": device_type,
+            "payload_schema": payload_schema,
+            "status": "authenticated",
+            "mqtt_username": device_id,
+            "mqtt_password": device_password,
+            "heartbeat_timeout_sec": self.config.heartbeat_timeout_sec,
+            "topics": {
+                "heartbeat": heartbeat_topic,
+                "status": status_topic,
+                "lwt": status_topic,
+                "uplink": uplink_topic,
+                "downlink": downlink_topic,
+            },
+        }
+        if self.is_connected:
             self._client.publish(
                 self.config.onboarding_status_topic,
                 payload=json.dumps(confirmation),
                 qos=1,
                 retain=False,
             )
+        return row
+
+    def approve_pending_device(
+        self,
+        device_id: str,
+        zone: str | None = None,
+        subzone: str | None = None,
+        location: str | None = None,
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        """Approve a pending onboarding request from UI and provision it immediately."""
+        with self._worker_lock:
+            pending = self.repo.get_pending_onboarding(device_id)
+            if not pending:
+                return False, "pending_device_not_found", None
+            defaults = self.repo.get_defaults()
+            final_zone = (zone or "").strip() or defaults["zone"]
+            final_subzone = (subzone or "").strip() or defaults["subzone"]
+            final_location = (location or "").strip() or defaults["location"]
+            self.repo.resolve_pending_onboarding(
+                device_id=device_id,
+                status="approved",
+                zone=final_zone,
+                subzone=final_subzone,
+                location=final_location,
+            )
+            row = self._provision_and_confirm_device(
+                device_id=pending["device_id"],
+                mac_id=pending["mac_id"],
+                device_type=pending["device_type"],
+                payload_schema=pending["payload_schema"],
+                zone=final_zone,
+                subzone=final_subzone,
+                location=final_location,
+            )
+            if not row:
+                return False, "dynsec_provision_failed", None
+            return True, "approved", row
+
+    def reject_pending_device(self, device_id: str, reason: str = "rejected_by_ui") -> tuple[bool, str]:
+        """Reject a pending onboarding request from UI and blacklist its MAC."""
+        with self._worker_lock:
+            pending = self.repo.get_pending_onboarding(device_id)
+            if not pending:
+                return False, "pending_device_not_found"
+            self.repo.resolve_pending_onboarding(device_id=device_id, status="rejected")
+            self.repo.record_denied_device(
+                mac_id=pending["mac_id"],
+                device_id=device_id,
+                device_type=pending["device_type"],
+                reason=reason,
+            )
+            if self.is_connected:
+                self.dynsec.disable_device_client(device_id)
+                self._client.publish(
+                    self.config.onboarding_status_topic,
+                    payload=json.dumps(
+                        {
+                            "device_id": device_id,
+                            "mac_id": pending["mac_id"],
+                            "status": "denied",
+                            "reason": reason,
+                        }
+                    ),
+                    qos=1,
+                    retain=False,
+                )
+            self.repo.record_event("onboarding_rejected", device_id, pending["mac_id"], reason)
+            return True, "rejected"
 
     def _handle_operational_message(self, topic: str, raw_payload: bytes) -> None:
         """Process operational telemetry, heartbeat, and status/LWT messages."""

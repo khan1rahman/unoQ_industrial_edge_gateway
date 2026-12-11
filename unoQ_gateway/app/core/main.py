@@ -40,6 +40,7 @@ class GatewaySettings:
     mqtt_username: str
     mqtt_password: str
     factory_tokens_by_type: dict[str, str]
+    require_ui_approval: bool
     influxdb_url: str
     sqlite_db_path: Path
 
@@ -93,6 +94,7 @@ def load_settings() -> GatewaySettings:
             "sensor": os.getenv("FACTORY_ONBOARDING_TOKEN", "").strip(),
             "relay_module": os.getenv("FACTORY_ONBOARDING_TOKEN_RELAY", "").strip(),
         },
+        require_ui_approval=os.getenv("GATEWAY_REQUIRE_UI_APPROVAL", "true").strip().lower() in ("1", "true", "yes"),
         influxdb_url=os.getenv("INFLUXDB_URL", str(deps.get("influxdb_url", "http://influxdb:8086"))),
         sqlite_db_path=Path(os.getenv("SQLITE_DB_PATH", "/var/lib/unoq_gateway/gateway.db")),
     )
@@ -171,6 +173,10 @@ def start_http_server(
                 self._send_json(200, {"commands": gatekeeper.pop_modbus_commands()})
                 return
 
+            if self.path == "/onboarding/pending":
+                self._send_json(200, {"pending_devices": repo.list_pending_onboarding()})
+                return
+
             self._send_json(404, {"error": "not_found"})
 
         def _read_json_body(self) -> dict | None:
@@ -245,6 +251,39 @@ def start_http_server(
                 self._send_json(200, res)
                 return
 
+            if self.path.startswith("/onboarding/") and self.path.endswith("/approve"):
+                device_id = self.path[len("/onboarding/") : -len("/approve")].strip("/")
+                body = self._read_json_body()
+                if body is None:
+                    return
+                ok, reason, row = gatekeeper.approve_pending_device(
+                    device_id=device_id,
+                    zone=str(body.get("zone", "")).strip() or None,
+                    subzone=str(body.get("subzone", "")).strip() or None,
+                    location=str(body.get("location", "")).strip() or None,
+                )
+                if not ok:
+                    code = 404 if reason == "pending_device_not_found" else 500
+                    self._send_json(code, {"error": reason, "device_id": device_id})
+                    return
+                self._send_json(200, {"status": "approved", "device": row})
+                return
+
+            if self.path.startswith("/onboarding/") and self.path.endswith("/reject"):
+                device_id = self.path[len("/onboarding/") : -len("/reject")].strip("/")
+                body = self._read_json_body()
+                if body is None:
+                    return
+                ok, reason = gatekeeper.reject_pending_device(
+                    device_id=device_id,
+                    reason=str(body.get("reason", "rejected_by_ui")).strip() or "rejected_by_ui",
+                )
+                if not ok:
+                    self._send_json(404, {"error": reason, "device_id": device_id})
+                    return
+                self._send_json(200, {"status": "rejected", "device_id": device_id})
+                return
+
             self._send_json(404, {"error": "not_found"})
 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
@@ -285,6 +324,7 @@ def main() -> int:
             topic_prefix=settings.topic_prefix,
             heartbeat_timeout_sec=settings.heartbeat_timeout_sec,
             heartbeat_check_interval_sec=settings.heartbeat_check_interval_sec,
+            require_ui_approval=settings.require_ui_approval,
         ),
         repo=repo,
     )

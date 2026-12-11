@@ -177,6 +177,7 @@ services:
       INFLUXDB_URL: ${INFLUXDB_URL:-http://influxdb:8086}
       INFLUXDB_ORG: ${INFLUXDB_INIT_ORG:-unoq_edge}
       INFLUXDB_BUCKET: ${INFLUXDB_INIT_BUCKET:-telemetry_raw}
+      GATEWAY_REQUIRE_UI_APPROVAL: ${GATEWAY_REQUIRE_UI_APPROVAL:-true}
       SQLITE_DB_PATH: /var/lib/unoq_gateway/gateway.db
     volumes:
       - ../../unoQ_gateway/config:/app/config:ro
@@ -193,6 +194,76 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
+    logging: *default-logging
+
+  backend:
+    build:
+      context: ../..
+      dockerfile: unoQ_backend/Dockerfile
+    image: unoq-edge-backend:${GATEWAY_IMAGE_TAG:-0.1.0-dev}
+    container_name: unoq_backend
+    init: true
+    restart: unless-stopped
+    depends_on:
+      gateway:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - edge_internal
+    ports:
+      - "${BACKEND_HOST_BIND:-127.0.0.1}:${BACKEND_HOST_PORT:-18000}:8000"
+    environment:
+      TZ: ${TZ:-UTC}
+      SQLITE_DB_PATH: /var/lib/unoq_gateway/gateway.db
+      GATEWAY_HTTP_URL: http://gateway:8090
+      INFLUXDB_URL: ${INFLUXDB_URL:-http://influxdb:8086}
+      INFLUXDB_INIT_ORG: ${INFLUXDB_INIT_ORG:-unoq_edge}
+      INFLUXDB_INIT_ADMIN_TOKEN: ${INFLUXDB_INIT_ADMIN_TOKEN:?Set INFLUXDB_INIT_ADMIN_TOKEN in .env}
+      MQTT_BROKER_HOST: ${MQTT_BROKER_HOST:-mosquitto}
+      MQTT_BROKER_PORT: ${MQTT_BROKER_PORT:-1883}
+      MQTT_BROKER_USERNAME: ${MQTT_GATEWAY_USERNAME:?Set MQTT_GATEWAY_USERNAME in .env}
+      MQTT_BROKER_PASSWORD: ${MQTT_GATEWAY_PASSWORD:?Set MQTT_GATEWAY_PASSWORD in .env}
+    volumes:
+      - ../../unoQ_gateway/data:/var/lib/unoq_gateway
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3); raise SystemExit(0 if r.status == 200 else 1)"
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging: *default-logging
+
+  webui:
+    build:
+      context: ../..
+      dockerfile: unoQ_webui/Dockerfile
+    image: unoq-edge-webui:${GATEWAY_IMAGE_TAG:-0.1.0-dev}
+    container_name: unoq_webui
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - edge_internal
+    ports:
+      - "${WEBUI_HOST_BIND:-127.0.0.1}:${WEBUI_HOST_PORT:-13000}:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/ >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     logging: *default-logging
 
 networks:

@@ -46,6 +46,8 @@ PINNED_IMAGES=(
   "nodered/node-red:4.0.9"
   "amir20/dozzle:v8.14.12"
   "python:3.12.16-slim-bookworm"
+  "node:20-alpine"
+  "nginx:1.27-alpine"
 )
 
 CONTAINERS=(
@@ -54,6 +56,8 @@ CONTAINERS=(
   "unoq_node_red"
   "unoq_dozzle"
   "unoq_gateway"
+  "unoq_backend"
+  "unoq_webui"
 )
 
 log_info() {
@@ -296,6 +300,10 @@ target_bindings = {
     "DOZZLE_HOST_PORT": "8080",
     "GATEWAY_HOST_BIND": lan_ip,
     "GATEWAY_HOST_PORT": "8090",
+    "BACKEND_HOST_BIND": lan_ip,
+    "BACKEND_HOST_PORT": "8000",
+    "WEBUI_HOST_BIND": lan_ip,
+    "WEBUI_HOST_PORT": "3000",
 }
 
 migratable_prior_values = {
@@ -785,16 +793,16 @@ deploy_and_verify() {
   log_info "Step H: Validating Docker Compose configuration..."
   compose_cmd config -q
 
-  require_root_free_space "building gateway image"
-  log_info "Building gateway image..."
-  compose_cmd build gateway
+  require_root_free_space "building gateway, backend, and webui images"
+  log_info "Building gateway, backend, and webui images..."
+  compose_cmd build gateway backend webui
 
   log_info "Starting Mosquitto and reconciling Dynamic Security ACLs..."
   compose_cmd up -d --no-deps mosquitto
   sleep 2
   bootstrap_mosquitto_dynsec_roles
 
-  log_info "Starting/reconciling all 5 Stage 1 services (never using down -v)..."
+  log_info "Starting/reconciling all 7 Edge Gateway services (never using down -v)..."
   compose_cmd up -d --remove-orphans
 
   log_info "Waiting up to ${HEALTH_WAIT_TIMEOUT_SEC}s for all containers to report healthy..."

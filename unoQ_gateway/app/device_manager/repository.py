@@ -152,6 +152,57 @@ class GatewayDatabase:
                     detail TEXT NOT NULL,
                     created_utc TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS pending_onboarding (
+                    device_id TEXT PRIMARY KEY,
+                    mac_id TEXT NOT NULL,
+                    device_type TEXT NOT NULL,
+                    payload_schema TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    assigned_zone TEXT,
+                    assigned_subzone TEXT,
+                    assigned_location TEXT,
+                    requested_utc TEXT NOT NULL,
+                    reviewed_utc TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS relay_channels (
+                    device_id TEXT NOT NULL,
+                    channel_key TEXT NOT NULL,
+                    channel_name TEXT NOT NULL DEFAULT '',
+                    timer_mode TEXT NOT NULL DEFAULT 'none',
+                    cyclic_on_min INTEGER NOT NULL DEFAULT 5,
+                    cyclic_off_min INTEGER NOT NULL DEFAULT 5,
+                    acyclic_on_hhmm TEXT NOT NULL DEFAULT '08:00',
+                    acyclic_off_hhmm TEXT NOT NULL DEFAULT '18:00',
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    last_state TEXT NOT NULL DEFAULT 'off',
+                    last_toggle_utc TEXT,
+                    updated_utc TEXT NOT NULL,
+                    PRIMARY KEY (device_id, channel_key)
+                );
+
+                CREATE TABLE IF NOT EXISTS relay_automation (
+                    rule_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    rule_name TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    trigger_device_id TEXT NOT NULL,
+                    trigger_metric TEXT NOT NULL,
+                    operator TEXT NOT NULL DEFAULT '>',
+                    threshold REAL NOT NULL,
+                    target_device_id TEXT NOT NULL,
+                    target_channel TEXT NOT NULL,
+                    action TEXT NOT NULL DEFAULT 'on',
+                    last_triggered_utc TEXT,
+                    created_utc TEXT NOT NULL,
+                    updated_utc TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS gateway_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_utc TEXT NOT NULL
+                );
                 """
             )
 
@@ -628,3 +679,82 @@ class GatewayDatabase:
             )
             conn.commit()
         return {"status": "recorded", "device_id": device_id, "event_type": event_type, "timestamp_utc": now}
+
+    def upsert_pending_onboarding(
+        self,
+        device_id: str,
+        mac_id: str,
+        device_type: str,
+        payload_schema: str,
+    ) -> dict[str, Any]:
+        """Insert or refresh a validated onboarding request awaiting UI approval."""
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO pending_onboarding
+                    (device_id, mac_id, device_type, payload_schema, status, requested_utc)
+                VALUES (?, ?, ?, ?, 'pending', ?)
+                ON CONFLICT(device_id) DO UPDATE SET
+                    mac_id = excluded.mac_id,
+                    device_type = excluded.device_type,
+                    payload_schema = excluded.payload_schema,
+                    status = CASE WHEN pending_onboarding.status = 'approved' THEN 'approved' ELSE 'pending' END,
+                    requested_utc = excluded.requested_utc
+                """,
+                (device_id, mac_id, device_type, payload_schema, now),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM pending_onboarding WHERE device_id = ?",
+                (device_id,),
+            ).fetchone()
+        assert row is not None
+        return dict(row)
+
+    def get_pending_onboarding(self, device_id: str) -> dict[str, Any] | None:
+        """Fetch a pending_onboarding row by device_id."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM pending_onboarding WHERE device_id = ?",
+                (device_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_pending_onboarding(self) -> list[dict[str, Any]]:
+        """List all pending onboarding requests awaiting UI approval."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM pending_onboarding WHERE status = 'pending' ORDER BY requested_utc DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def resolve_pending_onboarding(
+        self,
+        device_id: str,
+        status: str,
+        zone: str | None = None,
+        subzone: str | None = None,
+        location: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Mark a pending onboarding request as approved or rejected."""
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE pending_onboarding
+                SET status = ?,
+                    assigned_zone = COALESCE(?, assigned_zone),
+                    assigned_subzone = COALESCE(?, assigned_subzone),
+                    assigned_location = COALESCE(?, assigned_location),
+                    reviewed_utc = ?
+                WHERE device_id = ?
+                """,
+                (status, zone, subzone, location, now, device_id),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM pending_onboarding WHERE device_id = ?",
+                (device_id,),
+            ).fetchone()
+        return dict(row) if row else None
