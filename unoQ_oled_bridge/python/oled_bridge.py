@@ -1,16 +1,19 @@
-"""UNO Q Host OLED Bridge: reads Wi-Fi & Gateway device status and updates STM32 SH1106 OLED."""
+"""UNO Q Host OLED Bridge: reads Wi-Fi & Gateway device status and updates STM32 SH1106 OLED
+directly via /var/run/arduino-router.sock (MessagePack-RPC, zero external dependencies).
+"""
 
 from __future__ import annotations
 
 import json
 import os
+import socket
+import struct
 import subprocess
 import time
 import urllib.error
 import urllib.request
 
-from arduino.app_utils import App, Bridge
-
+ROUTER_SOCKET_PATH = os.getenv("ARDUINO_ROUTER_SOCKET", "/var/run/arduino-router.sock")
 GATEWAY_DEVICES_URL = os.getenv("GATEWAY_DEVICES_URL", "http://127.0.0.1:8090/devices")
 POLL_INTERVAL_SEC = float(os.getenv("OLED_POLL_INTERVAL_SEC", "2.0"))
 NEW_DEVICE_BANNER_SEC = float(os.getenv("OLED_NEW_DEVICE_BANNER_SEC", "10.0"))
@@ -24,6 +27,57 @@ _last_sent_text: str = ""
 _last_sent_at: float = 0.0
 _device_cycle_idx: int = 0
 _last_rotate_at: float = 0.0
+_next_msgid: int = 1
+
+
+def _pack_int(val: int) -> bytes:
+    if 0 <= val <= 0x7F:
+        return bytes([val])
+    if val <= 0xFFFFFFFF:
+        return b"\xce" + struct.pack(">I", val)
+    raise ValueError(f"Unsupported integer range: {val}")
+
+
+def _pack_str(text: str) -> bytes:
+    raw = text.encode("utf-8")
+    n = len(raw)
+    if n <= 31:
+        return bytes([0xA0 | n]) + raw
+    if n <= 0xFF:
+        return b"\xd9" + bytes([n]) + raw
+    if n <= 0xFFFF:
+        return b"\xda" + struct.pack(">H", n) + raw
+    raise ValueError(f"String too long for OLED RPC: {n}")
+
+
+def pack_msgpack_rpc_request(msgid: int, method: str, text_arg: str) -> bytes:
+    """Encode MessagePack-RPC Request: [0, msgid, method, [text_arg]]."""
+    return (
+        b"\x94"  # fixarray of 4 elements
+        + _pack_int(0)
+        + _pack_int(msgid)
+        + _pack_str(method)
+        + b"\x91"  # fixarray of 1 element
+        + _pack_str(text_arg)
+    )
+
+
+def call_router_bridge(method: str, text_arg: str, timeout_sec: float = 2.0) -> None:
+    """Send a MessagePack-RPC request to arduino-router over its Unix domain socket."""
+    global _next_msgid
+    msgid = _next_msgid
+    _next_msgid = (_next_msgid % 0x7FFFFFFF) + 1
+
+    frame = pack_msgpack_rpc_request(msgid, method, text_arg)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout_sec)
+        sock.connect(ROUTER_SOCKET_PATH)
+        sock.sendall(frame)
+        # Read response header/payload (e.g. [1, msgid, nil, nil]) so router completes cleanly
+        try:
+            sock.recv(1024)
+        except TimeoutError:
+            pass
 
 
 def _fit(text: str, width: int = 21) -> str:
@@ -117,21 +171,21 @@ def build_oled_payload() -> str:
     ])
 
 
-def loop() -> None:
+def main() -> int:
     global _last_sent_text, _last_sent_at
-
-    text = build_oled_payload()
-    now = time.monotonic()
-    if text != _last_sent_text or (now - _last_sent_at) >= 10.0:
-        try:
-            Bridge.call("update_oled", text)
-            _last_sent_text = text
-            _last_sent_at = now
-        except Exception as exc:
-            print(f"[oled_bridge] Bridge.call failed: {exc}")
-
-    time.sleep(POLL_INTERVAL_SEC)
+    print(f"[oled_bridge] Starting (socket={ROUTER_SOCKET_PATH}, gateway={GATEWAY_DEVICES_URL})")
+    while True:
+        text = build_oled_payload()
+        now = time.monotonic()
+        if text != _last_sent_text or (now - _last_sent_at) >= 10.0:
+            try:
+                call_router_bridge("update_oled", text)
+                _last_sent_text = text
+                _last_sent_at = now
+            except Exception as exc:
+                print(f"[oled_bridge] Router RPC failed: {exc}")
+        time.sleep(POLL_INTERVAL_SEC)
 
 
 if __name__ == "__main__":
-    App.run(user_loop=loop)
+    raise SystemExit(main())
