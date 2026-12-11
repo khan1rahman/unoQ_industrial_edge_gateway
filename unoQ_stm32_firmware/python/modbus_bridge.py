@@ -82,14 +82,24 @@ def _unpack_one(data: bytes, pos: int) -> tuple[Any, int]:
 
 def call_modbus(cmd: str, timeout_sec: float = 2.0) -> str:
     frame = pack_rpc_request(1, "modbus_cmd", cmd)
+    buf = bytearray()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout_sec)
         sock.connect(ROUTER_SOCKET_PATH)
         sock.sendall(frame)
-        raw = sock.recv(4096)
-    if not raw:
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            try:
+                msg, _ = _unpack_one(bytes(buf), 0)
+                break
+            except IndexError:
+                continue
+    if not buf:
         raise RuntimeError("Empty response from arduino-router")
-    msg, _ = _unpack_one(raw, 0)
+    msg, _ = _unpack_one(bytes(buf), 0)
     if not isinstance(msg, list) or len(msg) < 4:
         raise RuntimeError(f"Unexpected RPC response: {msg!r}")
     _, _, err, result = msg[:4]
