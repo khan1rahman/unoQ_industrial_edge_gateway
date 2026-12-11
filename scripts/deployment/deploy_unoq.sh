@@ -830,7 +830,106 @@ deploy_and_verify() {
   fi
   log_info "All 5 containers are running and healthy."
 
+  ensure_influxdb_buckets
+  provision_nodered_flow
   verify_stack_runtime
+}
+
+ensure_influxdb_buckets() {
+  log_info "Ensuring device-type InfluxDB buckets (telemetry_sensor, telemetry_relay, telemetry_modbus)..."
+  python3 - "$ENV_FILE" <<'PY'
+import subprocess
+import sys
+from pathlib import Path
+
+cfg = {}
+for raw in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#") or "=" not in line:
+        continue
+    k, v = line.split("=", 1)
+    cfg[k.strip()] = v.strip()
+
+org = cfg.get("INFLUXDB_INIT_ORG", "unoq_edge")
+token = cfg["INFLUXDB_INIT_ADMIN_TOKEN"]
+retention = cfg.get("INFLUXDB_INIT_RETENTION", "30d")
+buckets = ("telemetry_sensor", "telemetry_relay", "telemetry_modbus")
+
+existing = subprocess.run(
+    ["docker", "exec", "unoq_influxdb", "influx", "bucket", "list", "--org", org, "--token", token, "--json"],
+    capture_output=True,
+    text=True,
+)
+existing_names = set()
+if existing.returncode == 0:
+    import json
+    try:
+        for item in json.loads(existing.stdout or "[]"):
+            if isinstance(item, dict) and item.get("name"):
+                existing_names.add(item["name"])
+    except json.JSONDecodeError:
+        pass
+
+for b in buckets:
+    if b in existing_names:
+        continue
+    res = subprocess.run(
+        [
+            "docker", "exec", "unoq_influxdb",
+            "influx", "bucket", "create",
+            "--name", b, "--org", org, "--retention", retention, "--token", token,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0 and "already exists" not in (res.stderr + res.stdout).lower():
+        raise RuntimeError(f"Failed creating InfluxDB bucket '{b}': {res.stderr or res.stdout}")
+print("[INFO]  InfluxDB device-type buckets verified.")
+PY
+}
+
+provision_nodered_flow() {
+  local flow_template="${REPO_ROOT}/unoQ_docker/node_red/flows.json"
+  if [ ! -f "$flow_template" ]; then
+    log_warn "Node-RED flow template not found at ${flow_template}; skipping flow provisioning."
+    return 0
+  fi
+  log_info "Provisioning Node-RED telemetry/LWT flow via Admin API..."
+  python3 - "$ENV_FILE" "$flow_template" <<'PY'
+import json
+import sys
+import urllib.request
+from pathlib import Path
+
+cfg = {}
+for raw in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#") or "=" not in line:
+        continue
+    k, v = line.split("=", 1)
+    cfg[k.strip()] = v.strip()
+
+flows = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+for node in flows:
+    if node.get("id") == "unoq_mqtt_broker":
+        node["credentials"] = {
+            "user": cfg["MQTT_NODERED_USERNAME"],
+            "password": cfg["MQTT_NODERED_PASSWORD"],
+        }
+
+nr_bind = cfg.get("NODERED_HOST_BIND", "127.0.0.1")
+nr_port = cfg.get("NODERED_HOST_PORT", "11880")
+req = urllib.request.Request(
+    f"http://{nr_bind}:{nr_port}/flows",
+    data=json.dumps(flows).encode("utf-8"),
+    headers={"Content-Type": "application/json", "Node-RED-Deployment-Type": "full"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=10) as resp:
+    if resp.status not in (200, 204):
+        raise RuntimeError(f"Node-RED /flows returned HTTP {resp.status}")
+print("[INFO]  Node-RED telemetry, InfluxDB, and LWT/SQLite flow deployed.")
+PY
 }
 
 verify_stack_runtime() {

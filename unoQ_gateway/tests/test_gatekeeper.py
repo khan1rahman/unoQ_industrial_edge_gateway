@@ -297,6 +297,46 @@ class TestGatewayGatekeeper(unittest.TestCase):
         for bad in ({}, {"coil5": "on"}, {"coil0": "toggle"}, {"setpoint": -1}, {"setpoint": 70000}):
             self.assertFalse(validate_modbus_command(bad)[0])
 
+    def test_nodered_event_updates_lwt_and_failure_columns(self) -> None:
+        self.repo.upsert_authenticated_device(
+            device_id="sensor_aabbccddeeff",
+            mac_id="aabbccddeeff",
+            device_type="sensor",
+            payload_schema="sensor_v1",
+            zone="zone01",
+            subzone="subzone01",
+            location="default",
+            heartbeat_topic="unoq_gateway/zone01/subzone01/default/heartbeat/sensor/sensor_aabbccddeeff",
+            status_topic="unoq_gateway/status/devices",
+            uplink_topic="unoq_gateway/zone01/subzone01/default/telemetry/sensor/sensor_aabbccddeeff",
+            downlink_topic="unoq_gateway/zone01/subzone01/default/cmd/sensor/sensor_aabbccddeeff",
+            validated_topic="unoq_gateway/validated/sensor_aabbccddeeff/telemetry",
+        )
+        self.repo.record_nodered_event("sensor_aabbccddeeff", "lwt", status="online", reason="lwt_online")
+        dev1 = self.repo.get_authenticated_device("sensor_aabbccddeeff")
+        assert dev1 is not None
+        self.assertEqual(dev1["connection_status"], "online")
+        self.assertIsNotNone(dev1["last_online_utc"])
+
+        self.repo.record_nodered_event(
+            "sensor_aabbccddeeff",
+            "sensor_failure",
+            status="sensor_failure",
+            failed_sensors=["distance"],
+            reason="partial_sensor_fault:distance",
+        )
+        dev2 = self.repo.get_authenticated_device("sensor_aabbccddeeff")
+        assert dev2 is not None
+        self.assertEqual(dev2["failure_status"], "sensor_failure")
+        self.assertEqual(dev2["failed_sensors_json"], '["distance"]')
+        self.assertIsNotNone(dev2["last_failure_utc"])
+
+        self.repo.record_nodered_event("sensor_aabbccddeeff", "lwt", status="offline", reason="lwt_offline")
+        dev3 = self.repo.get_authenticated_device("sensor_aabbccddeeff")
+        assert dev3 is not None
+        self.assertEqual(dev3["connection_status"], "offline")
+        self.assertIsNotNone(dev3["last_offline_utc"])
+
 
 if __name__ == "__main__":
     unittest.main()

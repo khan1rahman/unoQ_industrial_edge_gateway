@@ -124,6 +124,12 @@ class GatewayDatabase:
                     connection_status TEXT NOT NULL DEFAULT 'offline',
                     last_heartbeat_utc TEXT,
                     last_telemetry_utc TEXT,
+                    last_online_utc TEXT,
+                    last_offline_utc TEXT,
+                    failure_status TEXT NOT NULL DEFAULT 'ok',
+                    failed_sensors_json TEXT NOT NULL DEFAULT '[]',
+                    last_failure_utc TEXT,
+                    last_failure_reason TEXT,
                     authenticated_at_utc TEXT NOT NULL,
                     updated_utc TEXT NOT NULL
                 );
@@ -154,6 +160,18 @@ class GatewayDatabase:
             if "id_prefix" not in cols:
                 conn.execute("ALTER TABLE device_id_rules ADD COLUMN id_prefix TEXT NOT NULL DEFAULT ''")
                 conn.execute("UPDATE device_id_rules SET id_prefix = 'sensor_' WHERE device_type = 'sensor'")
+
+            dev_cols = {r["name"] for r in conn.execute("PRAGMA table_info(authenticated_devices)").fetchall()}
+            for col_name, col_def in (
+                ("last_online_utc", "TEXT"),
+                ("last_offline_utc", "TEXT"),
+                ("failure_status", "TEXT NOT NULL DEFAULT 'ok'"),
+                ("failed_sensors_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("last_failure_utc", "TEXT"),
+                ("last_failure_reason", "TEXT"),
+            ):
+                if col_name not in dev_cols:
+                    conn.execute(f"ALTER TABLE authenticated_devices ADD COLUMN {col_name} {col_def}")
 
             conn.execute(
                 """
@@ -379,10 +397,12 @@ class GatewayDatabase:
                 UPDATE authenticated_devices
                 SET connection_status = 'online',
                     last_heartbeat_utc = ?,
+                    last_online_utc = CASE WHEN connection_status != 'online' OR last_online_utc IS NULL THEN ? ELSE last_online_utc END,
+                    failure_status = CASE WHEN failure_status = 'device_offline' THEN 'ok' ELSE failure_status END,
                     updated_utc = ?
                 WHERE device_id = ?
                 """,
-                (now, now, device_id),
+                (now, now, now, device_id),
             )
             conn.commit()
             updated = conn.execute(
@@ -402,13 +422,40 @@ class GatewayDatabase:
             conn.commit()
 
     def mark_status(self, device_id: str, status: str, now_utc: str | None = None) -> None:
-        """Update connection_status (online/offline) from broker LWT or watchdog."""
+        """Update connection_status (online/offline) and LWT transition timestamps."""
         now = now_utc or utc_now_iso()
         with self._connect() as conn:
-            conn.execute(
-                "UPDATE authenticated_devices SET connection_status = ?, updated_utc = ? WHERE device_id = ?",
-                (status, now, device_id),
-            )
+            if status == "online":
+                conn.execute(
+                    """
+                    UPDATE authenticated_devices
+                    SET connection_status = 'online',
+                        last_online_utc = ?,
+                        failure_status = CASE WHEN failure_status = 'device_offline' THEN 'ok' ELSE failure_status END,
+                        updated_utc = ?
+                    WHERE device_id = ?
+                    """,
+                    (now, now, device_id),
+                )
+            elif status == "offline":
+                conn.execute(
+                    """
+                    UPDATE authenticated_devices
+                    SET connection_status = 'offline',
+                        last_offline_utc = ?,
+                        failure_status = CASE WHEN failure_status = 'ok' THEN 'device_offline' ELSE failure_status END,
+                        last_failure_utc = ?,
+                        last_failure_reason = COALESCE(last_failure_reason, 'lwt_offline'),
+                        updated_utc = ?
+                    WHERE device_id = ?
+                    """,
+                    (now, now, now, device_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE authenticated_devices SET connection_status = ?, updated_utc = ? WHERE device_id = ?",
+                    (status, now, device_id),
+                )
             conn.commit()
 
     def find_stale_online_devices(self, cutoff_utc: str) -> list[dict[str, Any]]:
@@ -494,3 +541,90 @@ class GatewayDatabase:
             "online_devices": int(online_cnt),
             "denied_devices": int(denied_cnt),
         }
+
+    def record_nodered_event(
+        self,
+        device_id: str,
+        event_type: str,
+        status: str = "",
+        failed_sensors: list[str] | None = None,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Persist LWT online/offline or sensor/device failure events reported by Node-RED."""
+        now = utc_now_iso()
+        sensors_list = [str(s) for s in (failed_sensors or []) if s]
+        with self._connect() as conn:
+            dev = conn.execute(
+                "SELECT device_id, mac_id FROM authenticated_devices WHERE device_id = ?",
+                (device_id,),
+            ).fetchone()
+            mac_id = dev["mac_id"] if dev else None
+
+            if dev:
+                if event_type == "lwt":
+                    norm_status = status.strip().lower()
+                    if norm_status == "online":
+                        conn.execute(
+                            """
+                            UPDATE authenticated_devices
+                            SET connection_status = 'online',
+                                last_online_utc = ?,
+                                failure_status = CASE WHEN failure_status = 'device_offline' THEN 'ok' ELSE failure_status END,
+                                updated_utc = ?
+                            WHERE device_id = ?
+                            """,
+                            (now, now, device_id),
+                        )
+                    elif norm_status == "offline":
+                        conn.execute(
+                            """
+                            UPDATE authenticated_devices
+                            SET connection_status = 'offline',
+                                last_offline_utc = ?,
+                                failure_status = CASE WHEN failure_status = 'ok' THEN 'device_offline' ELSE failure_status END,
+                                last_failure_utc = ?,
+                                last_failure_reason = COALESCE(NULLIF(last_failure_reason, ''), ?),
+                                updated_utc = ?
+                            WHERE device_id = ?
+                            """,
+                            (now, now, reason or "lwt_offline", now, device_id),
+                        )
+                elif event_type in ("sensor_failure", "device_failure"):
+                    conn.execute(
+                        """
+                        UPDATE authenticated_devices
+                        SET failure_status = ?,
+                            failed_sensors_json = ?,
+                            last_failure_utc = ?,
+                            last_failure_reason = ?,
+                            updated_utc = ?
+                        WHERE device_id = ?
+                        """,
+                        (event_type, json.dumps(sensors_list), now, reason or event_type, now, device_id),
+                    )
+                elif event_type == "failure_cleared":
+                    conn.execute(
+                        """
+                        UPDATE authenticated_devices
+                        SET failure_status = 'ok',
+                            failed_sensors_json = '[]',
+                            last_failure_reason = NULL,
+                            updated_utc = ?
+                        WHERE device_id = ?
+                        """,
+                        (now, device_id),
+                    )
+
+            detail = json.dumps(
+                {"status": status, "failed_sensors": sensors_list, "reason": reason},
+                separators=(",", ":"),
+            )
+            conn.execute(
+                """
+                INSERT INTO validation_events (event_type, device_id, mac_id, detail, created_utc)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (f"nodered_{event_type}", device_id, mac_id, detail, now),
+            )
+            conn.commit()
+        return {"status": "recorded", "device_id": device_id, "event_type": event_type, "timestamp_utc": now}

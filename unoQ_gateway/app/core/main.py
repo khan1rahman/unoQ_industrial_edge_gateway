@@ -224,6 +224,27 @@ def start_http_server(
                 self._send_json(200, res)
                 return
 
+            if self.path == "/events/nodered":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                device_id = str(body.get("device_id", "")).strip()
+                event_type = str(body.get("event_type", "")).strip()
+                if not device_id or not event_type:
+                    self._send_json(400, {"error": "device_id_and_event_type_required"})
+                    return
+                raw_sensors = body.get("failed_sensors")
+                failed_sensors = [str(s) for s in raw_sensors] if isinstance(raw_sensors, list) else None
+                res = repo.record_nodered_event(
+                    device_id=device_id,
+                    event_type=event_type,
+                    status=str(body.get("status", "")),
+                    failed_sensors=failed_sensors,
+                    reason=str(body.get("reason", "")),
+                )
+                self._send_json(200, res)
+                return
+
             self._send_json(404, {"error": "not_found"})
 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002

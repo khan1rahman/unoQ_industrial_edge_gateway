@@ -92,6 +92,11 @@ services:
       - "${NODERED_HOST_BIND:-127.0.0.1}:${NODERED_HOST_PORT:-11880}:1880"
     environment:
       TZ: ${TZ:-UTC}
+      INFLUXDB_URL: http://influxdb:8086
+      INFLUXDB_INIT_ORG: ${INFLUXDB_INIT_ORG:-unoq_edge}
+      INFLUXDB_INIT_BUCKET: ${INFLUXDB_INIT_BUCKET:-telemetry_raw}
+      INFLUXDB_INIT_ADMIN_TOKEN: ${INFLUXDB_INIT_ADMIN_TOKEN:?Set INFLUXDB_INIT_ADMIN_TOKEN in .env}
+      GATEWAY_HTTP_URL: http://gateway:8090
     volumes:
       - ../node_red/data:/data
     healthcheck:
