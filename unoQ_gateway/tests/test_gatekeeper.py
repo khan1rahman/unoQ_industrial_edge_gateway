@@ -279,11 +279,15 @@ class TestGatewayGatekeeper(unittest.TestCase):
         )
         self.assertFalse(bad_res.ok)
 
-        cmd_ok, cmd_reason = validate_relay_command({"relays": [1, 0, 1, 0]})
-        self.assertTrue(cmd_ok, cmd_reason)
+        cmd_ok1, cmd_reason1 = validate_relay_command({"relay1": "on"})
+        self.assertTrue(cmd_ok1, cmd_reason1)
 
-        cmd_bad, _ = validate_relay_command({"relays": [1, 0, 1]})
-        self.assertFalse(cmd_bad)
+        cmd_ok2, cmd_reason2 = validate_relay_command({"relay2": "off", "relay4": "on"})
+        self.assertTrue(cmd_ok2, cmd_reason2)
+
+        for bad_cmd in ({}, {"relay5": "on"}, {"relay1": "toggle"}, {"relays": [1, 0, 1, 0]}):
+            cmd_bad, _ = validate_relay_command(bad_cmd)
+            self.assertFalse(cmd_bad)
 
 
 if __name__ == "__main__":

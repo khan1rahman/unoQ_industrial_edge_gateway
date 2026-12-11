@@ -69,7 +69,7 @@ Onboarding & operational topic contract (`unoq_gateway`):
   - Uplink (telemetry/status): `unoq_gateway/<zone>/<subzone>/<location>/telemetry/<device_type>/<device_id>`
     - Relay uplink payload: `{"device_id":"4ch_relay_v1_<mac>","device_type":"4ch_relay_module","device_location":"<loc>","timestamp":<epoch>,"relay_status":[1,0,1,0]}`
   - Downlink (cmd): `unoq_gateway/<zone>/<subzone>/<location>/cmd/<device_type>/<device_id>`
-    - Relay downlink payload (also dispatchable via `POST /devices/<device_id>/cmd` on port `8090`): `{"relays":[1,0,1,0]}`
+    - Relay downlink payload (also dispatchable via `POST /devices/<device_id>/cmd` on port `8090`): `{"relay1":"on"}` / `{"relay1":"off"}` (supports `relay1`..`relay4`, leaving other relays unchanged)
 - **Validated Gatekeeper Output (Node-RED → InfluxDB):** `unoq_gateway/validated/<device_id>/telemetry`
 - **Sensor-Fault Alerts (UI / Node-RED / future AWS IoT Core):** `unoq_gateway/alerts/<device_id>` (failed `-1` sensor readings are stripped and never routed to InfluxDB or SQLite; active failures are reflected as `sensor_status: "sensor_failure"` on `/devices` and will later forward to AWS IoT Core Rules Engine → Lambda)
 

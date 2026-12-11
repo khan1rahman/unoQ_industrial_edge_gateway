@@ -222,17 +222,31 @@ Gateway default topic hierarchy (always use topics returned in onboarding):
 
 6.4 Downlink Relay Commands
     - Topic   : saved topics.downlink
-    - Expected JSON payload:
+    - Expected JSON payload (per-relay partial update so unrelated relays are
+      never mistriggered):
         {
-          "relays": [1, 0, 1, 0]
+          "relay1": "on"
         }
+        or
+        {
+          "relay1": "off"
+        }
+      (Keys: "relay1", "relay2", "relay3", "relay4"; values: "on" or "off".
+       Multiple keys in one payload, e.g. {"relay1":"on","relay3":"off"}, may
+       also be supported.)
     - Firmware handling:
-        1) Parse JSON with ArduinoJson.
-        2) Validate doc["relays"] is a JSON array of size 4 and every element
-           is integer 0 or 1 (reject/ignore invalid payloads without crashing).
-        3) Drive GPIO outputs for Relay 1..4 according to relays[0..3].
-        4) Immediately publish the updated relay_status payload on topics.uplink
-           so UNO Q / Node-RED / InfluxDB reflect the confirmed hardware state.
+        1) Maintain an in-memory array uint8_t current_relays[4] = {0, 0, 0, 0}.
+        2) Parse incoming JSON with ArduinoJson.
+        3) For each key "relay1".."relay4" present in the JSON object:
+             - If value == "on"  (case-insensitive): set current_relays[i] = 1
+               and drive that relay's GPIO ON.
+             - If value == "off" (case-insensitive): set current_relays[i] = 0
+               and drive that relay's GPIO OFF.
+             - Leave any relay key NOT present in the JSON untouched.
+        4) Ignore unknown keys or invalid values without changing GPIO states.
+        5) Immediately publish the updated 4-element relay_status array
+           (e.g. [1, 0, 0, 0]) on topics.uplink so UNO Q / Node-RED / InfluxDB
+           reflect the confirmed hardware state.
 
 
 7. SECURITY & GIT HYGIENE

@@ -518,16 +518,18 @@ class MqttGatekeeper:
         if not self.is_connected:
             return False, "mqtt_not_connected"
 
+        payload_to_send = command_payload
         if dev["payload_schema"] == "4ch_relay_module":
             ok, reason = validate_relay_command(command_payload)
             if not ok:
                 return False, reason
+            payload_to_send = {k: str(v).strip().lower() for k, v in command_payload.items()}
 
         self._client.publish(
             dev["downlink_topic"],
-            payload=json.dumps(command_payload),
+            payload=json.dumps(payload_to_send),
             qos=1,
             retain=False,
         )
-        self.repo.record_event("command_dispatched", device_id, dev["mac_id"], json.dumps(command_payload))
+        self.repo.record_event("command_dispatched", device_id, dev["mac_id"], json.dumps(payload_to_send))
         return True, "published"

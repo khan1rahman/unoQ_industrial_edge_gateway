@@ -214,14 +214,15 @@ def _is_sensor_fault_sentinel(value: Any, spec: dict[str, Any]) -> bool:
 
 
 def validate_relay_command(payload: Any, expected_channels: int = 4) -> tuple[bool, str]:
-    """Validate downlink relay command payload: {'relays': [0|1, ...]}."""
-    if not isinstance(payload, dict):
-        return False, "command_not_object"
-    relays = payload.get("relays")
-    if not isinstance(relays, list) or len(relays) != expected_channels:
-        return False, "invalid_relays_array"
-    if not all(not isinstance(v, bool) and isinstance(v, int) and v in (0, 1) for v in relays):
-        return False, "invalid_relay_bit"
+    """Validate downlink relay command payload: {'relay1': 'on'|'off', ...}."""
+    if not isinstance(payload, dict) or not payload:
+        return False, "command_must_be_non_empty_object"
+    allowed_keys = {f"relay{i}" for i in range(1, expected_channels + 1)}
+    for key, val in payload.items():
+        if key not in allowed_keys:
+            return False, f"invalid_relay_key:{key}"
+        if not isinstance(val, str) or val.strip().lower() not in ("on", "off"):
+            return False, f"invalid_relay_state:{key}"
     return True, "ok"
 
 
