@@ -193,8 +193,10 @@ validate_system() {
 prepare_directories() {
   log_info "Step B: Preparing repository-relative persistent directories..."
   run_privileged python3 "${REPO_ROOT}/scripts/setup/prepare_docker_dirs.py" --apply-chown
-  mkdir -p "$SECRETS_DIR" "$MOSQUITTO_CA_PRIVATE_DIR" "${REPO_ROOT}/aws_secrets"
-  chmod 700 "$SECRETS_DIR" "$MOSQUITTO_CA_PRIVATE_DIR" "${REPO_ROOT}/aws_secrets"
+  mkdir -p "$SECRETS_DIR" "$MOSQUITTO_CA_PRIVATE_DIR"
+  chmod 700 "$SECRETS_DIR" "$MOSQUITTO_CA_PRIVATE_DIR"
+  run_privileged mkdir -p "${REPO_ROOT}/aws_secrets"
+  run_privileged chmod 700 "${REPO_ROOT}/aws_secrets"
 }
 
 sync_aws_certs_dir() {
