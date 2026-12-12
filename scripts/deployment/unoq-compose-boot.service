@@ -1,0 +1,14 @@
+[Unit]
+Description=UNO Q Edge Gateway Docker Compose Boot Starter
+After=network-online.target docker.service
+Wants=network-online.target docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash /home/arduino/unoq_edge_gateway/scripts/deployment/unoq_compose_boot.sh
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
