@@ -74,27 +74,46 @@ export function useGatewayData() {
     refresh();
     const timer = setInterval(refresh, 5000);
     let ws: WebSocket | null = null;
-    try {
-      ws = new WebSocket(getWsUrl());
-      ws.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(ev.data);
-          if (msg.type === "telemetry" && msg.device_id) {
-            setDevices((prev) =>
-              prev.map((d) => (d.device_id === msg.device_id ? { ...d, live_telemetry: msg.data } : d))
-            );
-          } else if (msg.type === "onboarding_pending" || msg.type === "lwt" || msg.type === "alert") {
-            refresh();
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let closed = false;
+
+    const connectWs = () => {
+      if (closed) return;
+      try {
+        ws = new WebSocket(getWsUrl());
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === "telemetry" && msg.device_id) {
+              setDevices((prev) =>
+                prev.map((d) => (d.device_id === msg.device_id ? { ...d, live_telemetry: msg.data } : d))
+              );
+            } else if (msg.type === "snapshot" && msg.data) {
+              setDevices((prev) =>
+                prev.map((d) => (msg.data[d.device_id] ? { ...d, live_telemetry: msg.data[d.device_id] } : d))
+              );
+            } else if (msg.type === "onboarding_pending" || msg.type === "lwt" || msg.type === "alert") {
+              refresh();
+            }
+          } catch {
+            // ignore malformed ws frame
           }
-        } catch {
-          // ignore malformed ws frame
-        }
-      };
-    } catch {
-      // fallback polling already active
-    }
+        };
+        ws.onclose = () => {
+          if (!closed) {
+            reconnectTimer = setTimeout(connectWs, 1500);
+          }
+        };
+      } catch {
+        // fallback polling already active
+      }
+    };
+
+    connectWs();
     return () => {
+      closed = true;
       clearInterval(timer);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       ws?.close();
     };
   }, [refresh]);

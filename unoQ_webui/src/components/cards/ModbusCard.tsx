@@ -48,6 +48,7 @@ export function ModbusCard({ device, onRefresh }: { device: GatewayDevice; onRef
       method: "POST",
       body: JSON.stringify({ target_type: "coil", key: `coil${idx}`, value: cur ? "off" : "on" }),
     });
+    setTimeout(onRefresh, 350);
   }
 
   async function handleRead(overrideType?: "holding" | "input" | "coil", overrideAddr?: number, overrideCount?: number) {

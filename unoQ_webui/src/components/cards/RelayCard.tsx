@@ -28,6 +28,7 @@ export function RelayCard({ device, onRefresh }: { device: GatewayDevice; onRefr
         method: "POST",
         body: JSON.stringify({ channel: ch.channel_key, state: nextState }),
       });
+      setTimeout(onRefresh, 250);
     } finally {
       setBusyKey(null);
     }
