@@ -266,6 +266,54 @@ services:
       start_period: 10s
     logging: *default-logging
 
+  aws_bridge:
+    build:
+      context: ../..
+      dockerfile: unoQ_aws_bridge/Dockerfile
+    image: unoq-edge-aws-bridge:${GATEWAY_IMAGE_TAG:-0.1.0-dev}
+    container_name: unoq_aws_bridge
+    init: true
+    restart: unless-stopped
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+      gateway:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - edge_internal
+    environment:
+      TZ: ${TZ:-UTC}
+      SQLITE_DB_PATH: /var/lib/unoq_gateway/gateway.db
+      GATEWAY_HTTP_URL: http://gateway:8090
+      MQTT_BROKER_HOST: ${MQTT_BROKER_HOST:-mosquitto}
+      MQTT_BROKER_PORT: ${MQTT_BROKER_PORT:-1883}
+      MQTT_BROKER_USERNAME: ${MQTT_GATEWAY_USERNAME:?Set MQTT_GATEWAY_USERNAME in .env}
+      MQTT_BROKER_PASSWORD: ${MQTT_GATEWAY_PASSWORD:?Set MQTT_GATEWAY_PASSWORD in .env}
+      AWS_IOT_ENABLED: ${AWS_IOT_ENABLED:-false}
+      AWS_IOT_ENDPOINT: ${AWS_IOT_ENDPOINT:-change_me_aws_iot_endpoint}
+      AWS_IOT_PORT: ${AWS_IOT_PORT:-8883}
+      AWS_IOT_CLIENT_ID: ${AWS_IOT_CLIENT_ID:-unoq_gateway_01}
+      AWS_IOT_TOPIC_PREFIX: ${AWS_IOT_TOPIC_PREFIX:-unoq/unoq_gateway_01}
+      AWS_CERTS_CONTAINER_DIR: /etc/aws_iot_certs
+    volumes:
+      - ../../unoQ_gateway/data:/var/lib/unoq_gateway
+      - ${AWS_CERTS_HOST_DIR:-../../aws_secrets}:/etc/aws_iot_certs:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8095/health', timeout=3); raise SystemExit(0 if r.status == 200 else 1)"
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *default-logging
+
 networks:
   edge_internal:
     name: unoq_edge_internal

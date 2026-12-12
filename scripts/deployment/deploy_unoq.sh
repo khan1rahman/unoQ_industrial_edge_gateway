@@ -58,6 +58,7 @@ CONTAINERS=(
   "unoq_gateway"
   "unoq_backend"
   "unoq_webui"
+  "unoq_aws_bridge"
 )
 
 log_info() {
@@ -192,8 +193,25 @@ validate_system() {
 prepare_directories() {
   log_info "Step B: Preparing repository-relative persistent directories..."
   run_privileged python3 "${REPO_ROOT}/scripts/setup/prepare_docker_dirs.py" --apply-chown
-  mkdir -p "$SECRETS_DIR" "$MOSQUITTO_CA_PRIVATE_DIR"
-  chmod 700 "$SECRETS_DIR" "$MOSQUITTO_CA_PRIVATE_DIR"
+  mkdir -p "$SECRETS_DIR" "$MOSQUITTO_CA_PRIVATE_DIR" "${REPO_ROOT}/aws_secrets"
+  chmod 700 "$SECRETS_DIR" "$MOSQUITTO_CA_PRIVATE_DIR" "${REPO_ROOT}/aws_secrets"
+}
+
+sync_aws_certs_dir() {
+  local src_dir="/home/arduino/.aws_iot_certs"
+  local dst_dir="${REPO_ROOT}/aws_secrets"
+  run_privileged mkdir -p "$dst_dir"
+  run_privileged chown 10001:10001 "$dst_dir"
+  run_privileged chmod 700 "$dst_dir"
+  if [ -d "$src_dir" ]; then
+    local f
+    for f in AmazonRootCA1.pem device_certificate.pem.crt device.pem.crt private.pem.key public.pem.key; do
+      if [ -f "${src_dir}/${f}" ]; then
+        run_privileged install -o 10001 -g 10001 -m 0600 "${src_dir}/${f}" "${dst_dir}/${f}"
+      fi
+    done
+    log_info "Synced AWS IoT certificates from ${src_dir} to ${dst_dir} (mode 0600, owner 10001:10001)."
+  fi
 }
 
 # ------------------------------------------------------------------------------
@@ -338,6 +356,12 @@ generated_defaults = {
     "GATEWAY_DEFAULT_ZONE": lambda: "zone01",
     "GATEWAY_DEFAULT_SUBZONE": lambda: "subzone01",
     "GATEWAY_DEFAULT_LOCATION": lambda: "default",
+    "AWS_IOT_ENABLED": lambda: "false",
+    "AWS_IOT_ENDPOINT": lambda: "change_me_aws_iot_endpoint",
+    "AWS_IOT_PORT": lambda: "8883",
+    "AWS_IOT_CLIENT_ID": lambda: "unoq_gateway_01",
+    "AWS_IOT_TOPIC_PREFIX": lambda: "unoq/unoq_gateway_01",
+    "AWS_CERTS_HOST_DIR": lambda: "../../aws_secrets",
 }
 
 if env_file.exists():
@@ -793,9 +817,10 @@ deploy_and_verify() {
   log_info "Step H: Validating Docker Compose configuration..."
   compose_cmd config -q
 
-  require_root_free_space "building gateway, backend, and webui images"
-  log_info "Building gateway, backend, and webui images..."
-  compose_cmd build gateway backend webui
+  require_root_free_space "building gateway, backend, webui, and aws_bridge images"
+  log_info "Building gateway, backend, webui, and aws_bridge images..."
+  sync_aws_certs_dir
+  compose_cmd build gateway backend webui aws_bridge
 
   log_info "Starting Mosquitto and reconciling Dynamic Security ACLs..."
   compose_cmd up -d --no-deps mosquitto
