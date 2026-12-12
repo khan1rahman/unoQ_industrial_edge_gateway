@@ -19,7 +19,7 @@ from modbus_bridge import call_modbus
 SLAVE_ID = int(os.getenv("MODBUS_SLAVE_ID", "1"))
 GATEWAY_PORT = int(os.getenv("GATEWAY_HOST_PORT", "8090"))
 POLL_INTERVAL_SEC = float(os.getenv("MODBUS_POLL_INTERVAL_SEC", "5.0"))
-CMD_CHECK_INTERVAL_SEC = float(os.getenv("MODBUS_CMD_CHECK_INTERVAL_SEC", "1.0"))
+CMD_CHECK_INTERVAL_SEC = float(os.getenv("MODBUS_CMD_CHECK_INTERVAL_SEC", "0.35"))
 
 
 def get_gateway_base_urls() -> list[str]:
@@ -108,9 +108,30 @@ def execute_pending_commands() -> bool:
     executed = False
     for item in cmds:
         slave_id = int(item.get("slave_id", SLAVE_ID))
+        req_id = item.get("request_id")
         cmd = item.get("command", {})
         if not isinstance(cmd, dict):
             continue
+
+        op = cmd.get("op")
+        if op:
+            addr = int(cmd.get("addr", 0))
+            arg2 = int(cmd.get("count", 1)) if op in ("read_holding", "read_input", "read_coils") else int(cmd.get("value", 0))
+            out = call_modbus(f"{op},{slave_id},{addr},{arg2}")
+            print(f"[modbus_poller] {op} slave={slave_id} addr={addr} arg={arg2} -> {out}")
+            if op in ("write_reg", "write_coil"):
+                executed = True
+            if req_id:
+                parts = out.split(",")
+                ok = bool(parts and parts[0] == "OK")
+                values = [int(x) for x in parts[1:]] if ok and len(parts) > 1 else []
+                _http_json(
+                    "POST",
+                    "/modbus/rpc_result",
+                    {"request_id": req_id, "ok": ok, "op": op, "addr": addr, "values": values, "raw": out},
+                )
+            continue
+
         for key, val in cmd.items():
             if key.startswith("coil"):
                 idx = int(key[4:])

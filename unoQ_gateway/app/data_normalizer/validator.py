@@ -227,9 +227,31 @@ def validate_relay_command(payload: Any, expected_channels: int = 4) -> tuple[bo
 
 
 def validate_modbus_command(payload: Any, expected_coils: int = 4) -> tuple[bool, str]:
-    """Validate downlink Modbus command: {'coil0': 'on'|'off', 'setpoint': 0..65535, 'reg3': 0..65535}."""
+    """Validate downlink Modbus command (legacy coil0/setpoint OR generic op/addr)."""
     if not isinstance(payload, dict) or not payload:
         return False, "command_must_be_non_empty_object"
+
+    op = payload.get("op")
+    if op is not None:
+        if op not in ("read_holding", "read_input", "read_coils", "write_reg", "write_coil"):
+            return False, f"invalid_modbus_op:{op}"
+        addr = payload.get("addr")
+        if isinstance(addr, bool) or not isinstance(addr, int) or addr < 0 or addr > 65535:
+            return False, "invalid_modbus_addr"
+        if op in ("read_holding", "read_input", "read_coils"):
+            cnt = payload.get("count", 1)
+            if isinstance(cnt, bool) or not isinstance(cnt, int) or cnt < 1 or cnt > 16:
+                return False, "invalid_modbus_count"
+        elif op == "write_reg":
+            val = payload.get("value")
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > 65535:
+                return False, "invalid_register_value"
+        elif op == "write_coil":
+            val = payload.get("value")
+            if isinstance(val, bool) or not isinstance(val, int) or val not in (0, 1):
+                return False, "invalid_coil_value"
+        return True, "ok"
+
     coil_keys = {f"coil{i}" for i in range(expected_coils)}
     reg_keys = {"setpoint", "reg3"}
     for key, val in payload.items():

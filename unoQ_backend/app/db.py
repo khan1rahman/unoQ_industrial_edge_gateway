@@ -74,6 +74,16 @@ class BackendDatabase:
                     value TEXT NOT NULL,
                     updated_utc TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS modbus_registers (
+                    device_id TEXT NOT NULL,
+                    reg_type TEXT NOT NULL,
+                    addr INTEGER NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    last_value INTEGER,
+                    updated_utc TEXT NOT NULL,
+                    PRIMARY KEY (device_id, reg_type, addr)
+                );
                 """
             )
             conn.commit()
@@ -319,3 +329,49 @@ class BackendDatabase:
                     (f"{prefix}{k}", json.dumps(v) if isinstance(v, (dict, list)) else str(v), now),
                 )
             conn.commit()
+
+    def list_modbus_registers(self, device_id: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM modbus_registers WHERE device_id = ? ORDER BY reg_type, addr",
+                (device_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_modbus_register(
+        self,
+        device_id: str,
+        reg_type: str,
+        addr: int,
+        label: str,
+        last_value: int | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO modbus_registers (device_id, reg_type, addr, label, last_value, updated_utc)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(device_id, reg_type, addr) DO UPDATE SET
+                    label = CASE WHEN excluded.label != '' THEN excluded.label ELSE modbus_registers.label END,
+                    last_value = COALESCE(excluded.last_value, modbus_registers.last_value),
+                    updated_utc = excluded.updated_utc
+                """,
+                (device_id, reg_type, addr, label.strip(), last_value, now),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM modbus_registers WHERE device_id = ? AND reg_type = ? AND addr = ?",
+                (device_id, reg_type, addr),
+            ).fetchone()
+        assert row is not None
+        return dict(row)
+
+    def delete_modbus_register(self, device_id: str, reg_type: str, addr: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM modbus_registers WHERE device_id = ? AND reg_type = ? AND addr = ?",
+                (device_id, reg_type, addr),
+            )
+            conn.commit()
+        return cur.rowcount > 0

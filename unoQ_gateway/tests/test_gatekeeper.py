@@ -294,7 +294,18 @@ class TestGatewayGatekeeper(unittest.TestCase):
         self.assertTrue(validate_modbus_command({"coil0": "on"})[0])
         self.assertTrue(validate_modbus_command({"coil2": "off", "setpoint": 42})[0])
         self.assertTrue(validate_modbus_command({"reg3": 100})[0])
-        for bad in ({}, {"coil5": "on"}, {"coil0": "toggle"}, {"setpoint": -1}, {"setpoint": 70000}):
+        self.assertTrue(validate_modbus_command({"op": "read_holding", "addr": 300, "count": 4})[0])
+        self.assertTrue(validate_modbus_command({"op": "write_reg", "addr": 8192, "value": 5000})[0])
+        self.assertTrue(validate_modbus_command({"op": "write_coil", "addr": 12, "value": 1})[0])
+        for bad in (
+            {},
+            {"coil5": "on"},
+            {"coil0": "toggle"},
+            {"setpoint": -1},
+            {"setpoint": 70000},
+            {"op": "read_holding", "addr": 70000, "count": 1},
+            {"op": "read_holding", "addr": 10, "count": 32},
+        ):
             self.assertFalse(validate_modbus_command(bad)[0])
 
     def test_nodered_event_updates_lwt_and_failure_columns(self) -> None:

@@ -173,6 +173,15 @@ def start_http_server(
                 self._send_json(200, {"commands": gatekeeper.pop_modbus_commands()})
                 return
 
+            if self.path.startswith("/modbus/rpc_result/"):
+                req_id = self.path[len("/modbus/rpc_result/") :].strip("/")
+                res = gatekeeper.pop_modbus_rpc_result(req_id)
+                if not res:
+                    self._send_json(404, {"error": "not_ready"})
+                    return
+                self._send_json(200, res)
+                return
+
             if self.path == "/onboarding/pending":
                 self._send_json(200, {"pending_devices": repo.list_pending_onboarding()})
                 return
@@ -228,6 +237,18 @@ def start_http_server(
                 error = str(body.get("error", ""))
                 res = gatekeeper.ingest_modbus_telemetry(slave_id=slave_id, ok=ok, telemetry=telemetry, error=error)
                 self._send_json(200, res)
+                return
+
+            if self.path == "/modbus/rpc_result":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                req_id = str(body.get("request_id", "")).strip()
+                if not req_id:
+                    self._send_json(400, {"error": "request_id_required"})
+                    return
+                gatekeeper.record_modbus_rpc_result(req_id, body)
+                self._send_json(200, {"status": "stored"})
                 return
 
             if self.path == "/events/nodered":

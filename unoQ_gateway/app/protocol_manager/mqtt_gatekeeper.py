@@ -65,6 +65,7 @@ class MqttGatekeeper:
         self._active_sensor_faults: dict[str, list[str]] = {}
         self._modbus_cmd_lock = threading.Lock()
         self._modbus_cmd_queue: deque[dict[str, Any]] = deque(maxlen=64)
+        self._modbus_rpc_results: dict[str, dict[str, Any]] = {}
         self._watchdog_thread: threading.Thread | None = None
 
         self._client = mqtt.Client(
@@ -648,11 +649,13 @@ class MqttGatekeeper:
 
         payload_to_send = command_payload
         if dev["device_type"] == "modbus_rtu":
-            ok, reason = validate_modbus_command(command_payload)
+            req_id = command_payload.get("request_id")
+            cmd_to_validate = {k: v for k, v in command_payload.items() if k != "request_id"}
+            ok, reason = validate_modbus_command(cmd_to_validate)
             if not ok:
                 return False, reason
             normalized_cmd: dict[str, Any] = {}
-            for k, v in command_payload.items():
+            for k, v in cmd_to_validate.items():
                 normalized_cmd[k] = v.strip().lower() if isinstance(v, str) else v
             slave_id = 1
             if device_id.startswith("modbus_slave_"):
@@ -660,10 +663,11 @@ class MqttGatekeeper:
                     slave_id = int(device_id.split("_")[-1])
                 except ValueError:
                     slave_id = 1
+            item: dict[str, Any] = {"device_id": device_id, "slave_id": slave_id, "command": normalized_cmd}
+            if isinstance(req_id, str) and req_id.strip():
+                item["request_id"] = req_id.strip()
             with self._modbus_cmd_lock:
-                self._modbus_cmd_queue.append(
-                    {"device_id": device_id, "slave_id": slave_id, "command": normalized_cmd}
-                )
+                self._modbus_cmd_queue.append(item)
             self.repo.record_event("modbus_cmd_queued", device_id, dev["mac_id"], json.dumps(normalized_cmd))
             return True, "queued"
 
@@ -701,6 +705,16 @@ class MqttGatekeeper:
             cmds = list(self._modbus_cmd_queue)
             self._modbus_cmd_queue.clear()
             return cmds
+
+    def record_modbus_rpc_result(self, request_id: str, data: dict[str, Any]) -> None:
+        with self._modbus_cmd_lock:
+            if len(self._modbus_rpc_results) > 100:
+                self._modbus_rpc_results.clear()
+            self._modbus_rpc_results[request_id] = data
+
+    def pop_modbus_rpc_result(self, request_id: str) -> dict[str, Any] | None:
+        with self._modbus_cmd_lock:
+            return self._modbus_rpc_results.pop(request_id, None)
 
     def ingest_modbus_telemetry(
         self,

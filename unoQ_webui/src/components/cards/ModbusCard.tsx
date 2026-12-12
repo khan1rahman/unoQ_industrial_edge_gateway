@@ -1,15 +1,44 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { apiFetch } from "@/lib/api";
 import { GatewayDevice } from "@/lib/useGatewayData";
 
+interface WatchRegister {
+  device_id: string;
+  reg_type: "holding" | "input" | "coil";
+  addr: number;
+  label: string;
+  last_value: number | null;
+}
+
 export function ModbusCard({ device, onRefresh }: { device: GatewayDevice; onRefresh: () => void }) {
-  const [regKey, setRegKey] = useState("setpoint");
-  const [regValue, setRegValue] = useState("50");
+  const [regType, setRegType] = useState<"holding" | "input" | "coil">("holding");
+  const [addr, setAddr] = useState("0");
+  const [countOrVal, setCountOrVal] = useState("4");
+  const [label, setLabel] = useState("");
   const [busy, setBusy] = useState(false);
+  const [rwResult, setRwResult] = useState<{ ok: boolean; addr: number; values: number[]; raw: string } | null>(null);
+  const [rwError, setRwError] = useState("");
+  const [watchlist, setWatchlist] = useState<WatchRegister[]>([]);
+
   const tel = device.live_telemetry || {};
   const isOnline = device.connection_status === "online";
+
+  const loadWatchlist = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ registers: WatchRegister[] }>(
+        `/api/modbus/${encodeURIComponent(device.device_id)}/registers`
+      );
+      setWatchlist(res.registers || []);
+    } catch {
+      // ignore
+    }
+  }, [device.device_id]);
+
+  useEffect(() => {
+    loadWatchlist();
+  }, [loadWatchlist]);
 
   async function toggleCoil(idx: number) {
     if (!isOnline) return;
@@ -21,17 +50,75 @@ export function ModbusCard({ device, onRefresh }: { device: GatewayDevice; onRef
     });
   }
 
-  async function writeRegister() {
+  async function handleRead(overrideType?: "holding" | "input" | "coil", overrideAddr?: number, overrideCount?: number) {
     if (!isOnline) return;
     setBusy(true);
+    setRwError("");
+    const t = overrideType ?? regType;
+    const a = overrideAddr ?? Number(addr);
+    const c = overrideCount ?? Math.min(16, Math.max(1, Number(countOrVal) || 1));
+    const op = t === "coil" ? "read_coils" : t === "input" ? "read_input" : "read_holding";
     try {
-      await apiFetch(`/api/modbus/${encodeURIComponent(device.device_id)}/write`, {
-        method: "POST",
-        body: JSON.stringify({ target_type: "register", key: regKey, value: Number(regValue) }),
-      });
+      const res = await apiFetch<{ ok: boolean; addr: number; values: number[]; raw: string }>(
+        `/api/modbus/${encodeURIComponent(device.device_id)}/rw`,
+        {
+          method: "POST",
+          body: JSON.stringify({ op, addr: a, count: c }),
+        }
+      );
+      setRwResult(res);
+      if (!res.ok) setRwError(res.raw || "Modbus read failed");
+      loadWatchlist();
+    } catch (err: any) {
+      setRwError(err?.message || "Read failed");
     } finally {
       setBusy(false);
     }
+  }
+
+  async function handleWrite() {
+    if (!isOnline || regType === "input") return;
+    setBusy(true);
+    setRwError("");
+    const a = Number(addr);
+    const v = Number(countOrVal);
+    const op = regType === "coil" ? "write_coil" : "write_reg";
+    try {
+      const res = await apiFetch<{ ok: boolean; addr: number; values: number[]; raw: string }>(
+        `/api/modbus/${encodeURIComponent(device.device_id)}/rw`,
+        {
+          method: "POST",
+          body: JSON.stringify({ op, addr: a, value: v }),
+        }
+      );
+      setRwResult(res);
+      if (!res.ok) setRwError(res.raw || "Modbus write failed");
+      loadWatchlist();
+      onRefresh();
+    } catch (err: any) {
+      setRwError(err?.message || "Write failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveToWatchlist() {
+    const a = Number(addr);
+    if (Number.isNaN(a) || a < 0 || a > 65535) return;
+    await apiFetch(`/api/modbus/${encodeURIComponent(device.device_id)}/registers`, {
+      method: "PUT",
+      body: JSON.stringify({ reg_type: regType, addr: a, label: label || `${regType.toUpperCase()} ${a}` }),
+    });
+    setLabel("");
+    loadWatchlist();
+  }
+
+  async function removeWatch(w: WatchRegister) {
+    await apiFetch(
+      `/api/modbus/${encodeURIComponent(device.device_id)}/registers/${w.reg_type}/${w.addr}`,
+      { method: "DELETE" }
+    );
+    loadWatchlist();
   }
 
   return (
@@ -68,7 +155,7 @@ export function ModbusCard({ device, onRefresh }: { device: GatewayDevice; onRef
           const raw = isOnline ? tel[`coil_${idx}`] : undefined;
           const hasState = typeof raw === "number";
           const on = hasState && raw === 1;
-          const label = hasState ? (on ? "ON" : "OFF") : "--";
+          const stateLabel = hasState ? (on ? "ON" : "OFF") : "--";
           return (
             <button
               key={idx}
@@ -78,29 +165,155 @@ export function ModbusCard({ device, onRefresh }: { device: GatewayDevice; onRef
               title={!isOnline ? "Device is offline" : undefined}
             >
               <span>Coil {idx}</span>
-              <span style={{ fontSize: "0.75rem" }}>{label}</span>
+              <span style={{ fontSize: "0.75rem" }}>{stateLabel}</span>
             </button>
           );
         })}
       </div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto", gap: 8, marginTop: 14 }}>
-        <select className="glass-select" value={regKey} onChange={(e) => setRegKey(e.target.value)} disabled={!isOnline}>
-          <option value="setpoint">Hreg 3 (Setpoint / VFD)</option>
-          <option value="reg3">Register 3</option>
-        </select>
-        <input
-          type="number"
-          min={0}
-          max={65535}
-          className="glass-input"
-          value={regValue}
-          disabled={!isOnline}
-          onChange={(e) => setRegValue(e.target.value)}
-        />
-        <button className="glass-btn primary" disabled={!isOnline || busy} onClick={writeRegister}>
-          Set Reg
-        </button>
+      {/* Arbitrary VFD / PLC Register Read & Write */}
+      <div
+        style={{
+          marginTop: 14,
+          padding: 12,
+          borderRadius: 14,
+          background: "rgba(15, 19, 24, 0.72)",
+          border: "1px solid var(--glass-border)",
+          display: "grid",
+          gap: 8,
+        }}
+      >
+        <div style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--mint-bright)" }}>
+          VFD / PLC Register Read &amp; Write (0–65535)
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "1.2fr 0.8fr 0.9fr", gap: 6 }}>
+          <select
+            className="glass-select"
+            value={regType}
+            disabled={!isOnline}
+            onChange={(e) => setRegType(e.target.value as "holding" | "input" | "coil")}
+          >
+            <option value="holding">Holding (FC03/06)</option>
+            <option value="input">Input (FC04)</option>
+            <option value="coil">Coil (FC01/05)</option>
+          </select>
+          <input
+            type="number"
+            min={0}
+            max={65535}
+            className="glass-input"
+            value={addr}
+            disabled={!isOnline}
+            onChange={(e) => setAddr(e.target.value)}
+            placeholder="Addr"
+            title="Register Address (0-65535)"
+          />
+          <input
+            type="number"
+            min={0}
+            max={65535}
+            className="glass-input"
+            value={countOrVal}
+            disabled={!isOnline}
+            onChange={(e) => setCountOrVal(e.target.value)}
+            placeholder="Cnt / Val"
+            title="Count (1-16) for Read, or Value for Write"
+          />
+        </div>
+
+        <div style={{ display: "flex", gap: 6 }}>
+          <button className="glass-btn" style={{ flex: 1 }} disabled={!isOnline || busy} onClick={() => handleRead()}>
+            {busy ? "..." : "Read"}
+          </button>
+          <button
+            className="glass-btn primary"
+            style={{ flex: 1 }}
+            disabled={!isOnline || busy || regType === "input"}
+            onClick={handleWrite}
+            title={regType === "input" ? "Input registers are read-only" : undefined}
+          >
+            Write
+          </button>
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 6 }}>
+          <input
+            className="glass-input"
+            value={label}
+            onChange={(e) => setLabel(e.target.value)}
+            placeholder="Label to bookmark (e.g. VFD Freq)"
+          />
+          <button className="glass-btn" onClick={saveToWatchlist}>Save Addr</button>
+        </div>
+
+        {rwError && <div style={{ color: "var(--danger)", fontSize: "0.78rem" }}>{rwError}</div>}
+
+        {rwResult && rwResult.ok && rwResult.values.length > 0 && (
+          <table className="data-table" style={{ fontSize: "0.78rem" }}>
+            <thead>
+              <tr>
+                <th>Addr</th>
+                <th>Dec</th>
+                <th>Hex</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rwResult.values.map((val, i) => (
+                <tr key={i}>
+                  <td>{rwResult.addr + i}</td>
+                  <td style={{ color: "var(--mint-bright)", fontWeight: 600 }}>{val}</td>
+                  <td>0x{val.toString(16).toUpperCase().padStart(4, "0")}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+
+        {watchlist.length > 0 && (
+          <div style={{ display: "grid", gap: 6, marginTop: 4 }}>
+            <div style={{ fontSize: "0.74rem", color: "var(--text-muted)" }}>Saved Registers</div>
+            {watchlist.map((w) => (
+              <div
+                key={`${w.reg_type}-${w.addr}`}
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 6,
+                  padding: "6px 8px",
+                  borderRadius: 10,
+                  background: "rgba(255,255,255,0.03)",
+                  fontSize: "0.78rem",
+                }}
+              >
+                <div>
+                  <strong>{w.label}</strong>{" "}
+                  <span style={{ color: "var(--text-muted)" }}>({w.reg_type} @{w.addr})</span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <span style={{ color: "var(--mint-bright)", fontWeight: 600 }}>
+                    {w.last_value ?? "--"}
+                  </span>
+                  <button
+                    className="glass-btn"
+                    style={{ padding: "3px 8px", fontSize: "0.72rem" }}
+                    disabled={!isOnline || busy}
+                    onClick={() => handleRead(w.reg_type, w.addr, 1)}
+                  >
+                    Read
+                  </button>
+                  <button
+                    className="glass-btn danger"
+                    style={{ padding: "3px 7px", fontSize: "0.72rem" }}
+                    onClick={() => removeWatch(w)}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );
