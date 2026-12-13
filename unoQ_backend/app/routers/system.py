@@ -229,6 +229,11 @@ async def upload_aws_certs(body: AwsCertsBody) -> dict:
     for filename, content in provided.items():
         if len(content.encode("utf-8")) > _MAX_PEM_BYTES:
             raise HTTPException(status_code=400, detail=f"{filename} exceeds 64 KB limit")
+        if "<PASTE YOUR" in content:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{filename} is a template placeholder, not a real certificate/key",
+            )
         if "-----BEGIN " not in content or "-----END " not in content:
             raise HTTPException(status_code=400, detail=f"{filename} does not look like a valid PEM file")
         target = certs_dir / filename
