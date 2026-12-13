@@ -13,6 +13,7 @@ class GitConfigBody(BaseModel):
     branch: str = "develop"
     username: str = ""
     token: str = ""
+    sudo_password: str = ""
 
 
 class CloudSyncBody(BaseModel):
@@ -29,8 +30,10 @@ async def get_git_config(request: Request) -> dict:
         "branch": cfg.get("branch", "develop"),
         "username": cfg.get("username", ""),
         "has_token": bool(cfg.get("token")),
+        "has_sudo_password": bool(cfg.get("sudo_password")),
         "last_update_status": cfg.get("last_update_status", "idle"),
         "last_update_utc": cfg.get("last_update_utc", ""),
+        "last_update_message": cfg.get("last_update_message", ""),
     }
 
 
@@ -43,6 +46,8 @@ async def save_git_config(body: GitConfigBody, request: Request) -> dict:
     }
     if body.token.strip():
         vals["token"] = body.token.strip()
+    if body.sudo_password:
+        vals["sudo_password"] = body.sudo_password
     request.app.state.db.set_settings_group("git_", vals)
     return {"status": "saved"}
 
@@ -55,12 +60,16 @@ async def request_git_update(request: Request) -> dict:
     now = utc_now_iso()
     db.set_settings_group(
         "git_",
-        {"last_update_status": "requested", "last_update_utc": now},
+        {
+            "last_update_status": "requested",
+            "last_update_utc": now,
+            "last_update_message": "Queued for host updater service...",
+        },
     )
     return {
         "status": "requested",
         "timestamp_utc": now,
-        "message": "Update request recorded. Run update_unoq.sh on host or host updater daemon to apply.",
+        "message": "Update queued. Host updater service will pull and deploy shortly.",
     }
 
 

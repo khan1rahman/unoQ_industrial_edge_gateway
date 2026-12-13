@@ -81,6 +81,8 @@ die() {
 run_privileged() {
   if [ "$(id -u)" -eq 0 ]; then
     "$@"
+  elif [ -n "${UNOQ_SUDO_PASSWORD:-}" ] && command -v sudo >/dev/null 2>&1; then
+    printf '%s\n' "$UNOQ_SUDO_PASSWORD" | sudo -S -p '' "$@"
   elif command -v sudo >/dev/null 2>&1; then
     sudo "$@"
   else

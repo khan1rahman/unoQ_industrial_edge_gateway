@@ -1,0 +1,17 @@
+[Unit]
+Description=UNO Q Edge Gateway UI-Triggered GitHub Updater
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=arduino
+WorkingDirectory=/home/arduino/unoq_edge_gateway
+ExecStart=/usr/bin/python3 -u /home/arduino/unoq_edge_gateway/scripts/deployment/unoq_host_updater.py
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
