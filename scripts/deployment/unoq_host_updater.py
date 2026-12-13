@@ -1,69 +1,70 @@
 """UNO Q Host Updater Service:
-Watches gateway.db for `git_last_update_status == 'requested'` triggered from the Web UI,
+Polls FastAPI backend (/api/system/git/claim) for UI-triggered GitHub update requests,
 performs fast-forward Git pull using temporary GIT_ASKPASS credentials, and runs deploy_unoq.sh
 using the stored sudo password (never logging secrets).
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
-import sqlite3
 import stat
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.request
+from typing import Any
 
 REPO_ROOT = Path(os.getenv("UNOQ_REPO_ROOT", "/home/arduino/unoq_edge_gateway"))
-DB_PATH = Path(os.getenv("SQLITE_DB_PATH", str(REPO_ROOT / "unoQ_gateway" / "data" / "gateway.db")))
+BACKEND_PORT = int(os.getenv("BACKEND_HOST_PORT", "8000"))
 POLL_INTERVAL_SEC = float(os.getenv("UPDATER_POLL_SEC", "5.0"))
 
 
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def read_git_settings(db_path: Path) -> dict[str, str]:
-    conn = sqlite3.connect(str(db_path), timeout=10.0)
-    conn.row_factory = sqlite3.Row
+def get_backend_urls() -> list[str]:
+    explicit = os.getenv("BACKEND_BASE_URL", "").strip().rstrip("/")
+    if explicit:
+        return [explicit]
+    urls: list[str] = []
     try:
-        rows = conn.execute(
-            "SELECT key, value FROM gateway_settings WHERE key LIKE 'git_%'"
-        ).fetchall()
-        return {r["key"][4:]: r["value"] for r in rows}
-    finally:
-        conn.close()
+        res = subprocess.run(
+            ["ip", "-4", "-o", "addr", "show", "wlan0"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            for token in res.stdout.split():
+                if "/" in token and token.count(".") == 3:
+                    urls.append(f"http://{token.split('/', 1)[0]}:{BACKEND_PORT}")
+                    break
+    except Exception:
+        pass
+    urls.append(f"http://127.0.0.1:{BACKEND_PORT}")
+    return urls
 
 
-def set_update_status(db_path: Path, status: str, message: str) -> None:
-    now = utc_now_iso()
-    conn = sqlite3.connect(str(db_path), timeout=10.0)
-    try:
-        for k, v in (
-            ("git_last_update_status", status),
-            ("git_last_update_utc", now),
-            ("git_last_update_message", message[:500]),
-        ):
-            conn.execute(
-                """
-                INSERT INTO gateway_settings (key, value, updated_utc)
-                VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_utc = excluded.updated_utc
-                """,
-                (k, v, now),
-            )
-        conn.commit()
-    finally:
-        conn.close()
+def post_json(path: str, payload: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    body = json.dumps(payload or {}).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    for base in get_backend_urls():
+        req = urllib.request.Request(f"{base}{path}", data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                if resp.status == 200:
+                    return json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+            continue
+    return None
 
 
-def run_update(cfg: dict[str, str]) -> tuple[bool, str]:
-    branch = cfg.get("branch", "develop").strip() or "develop"
-    repo_url = cfg.get("repo_url", "").strip()
-    username = cfg.get("username", "").strip()
-    token = cfg.get("token", "").strip()
-    sudo_pw = cfg.get("sudo_password", "")
+def run_update(cfg: dict[str, Any]) -> tuple[bool, str]:
+    branch = str(cfg.get("branch", "develop")).strip() or "develop"
+    repo_url = str(cfg.get("repo_url", "")).strip()
+    username = str(cfg.get("username", "")).strip()
+    token = str(cfg.get("token", "")).strip()
+    sudo_pw = str(cfg.get("sudo_password", ""))
 
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -121,16 +122,17 @@ def run_update(cfg: dict[str, str]) -> tuple[bool, str]:
 
 
 def main() -> int:
-    print(f"[unoq-updater] Watching {DB_PATH} for UI update requests...")
+    print(f"[unoq-updater] Watching FastAPI backend for UI update requests...")
     while True:
         try:
-            if DB_PATH.is_file():
-                cfg = read_git_settings(DB_PATH)
-                if cfg.get("last_update_status") == "requested":
-                    set_update_status(DB_PATH, "updating", "Pulling from GitHub and deploying...")
-                    ok, msg = run_update(cfg)
-                    set_update_status(DB_PATH, "succeeded" if ok else "failed", msg)
-                    print(f"[unoq-updater] {'OK' if ok else 'FAILED'}: {msg}")
+            job = post_json("/api/system/git/claim")
+            if job and job.get("pending"):
+                ok, msg = run_update(job)
+                post_json(
+                    "/api/system/git/status",
+                    {"status": "succeeded" if ok else "failed", "message": msg},
+                )
+                print(f"[unoq-updater] {'OK' if ok else 'FAILED'}: {msg}")
         except Exception as exc:
             print(f"[unoq-updater] Error: {exc}")
         time.sleep(POLL_INTERVAL_SEC)
