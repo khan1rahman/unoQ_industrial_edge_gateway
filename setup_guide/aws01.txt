@@ -1,0 +1,156 @@
+================================================================================
+AWS EXECUTION GUIDE - TASK 01 (aws01.txt)
+Connecting UNO Q Edge Gateway to AWS IoT Core (Bidirectional mTLS + Bridge)
+================================================================================
+NOTE: All AWS account IDs, regions, endpoints, and certificates in this guide
+      use placeholders. Never commit real AWS credentials or account IDs.
+================================================================================
+
+1. CREATE AWS IOT THING
+--------------------------------------------------------------------------------
+- In AWS IoT Core Console:
+  Manage -> Things -> Create things -> Create single thing
+- Thing Name : unoQ_edge_gateway
+- MQTT Client ID used by gateway : unoq_gateway_01 (must match AWS_IOT_CLIENT_ID)
+
+
+2. CREATE DEVICE CERTIFICATE (INITIALLY INACTIVE)
+--------------------------------------------------------------------------------
+- During Thing creation (or Security -> Certificates -> Create certificate):
+  - Choose "Auto-generate a new certificate".
+  - Initially keep it INACTIVE without any policy attached until policy is ready.
+  - Download the certificate files:
+      1) AmazonRootCA1.pem
+      2) <id>-certificate.pem.crt  (rename to device_certificate.pem.crt)
+      3) <id>-private.pem.key      (rename to private.pem.key)
+
+
+3. CREATE IOT POLICY & ATTACH TO CERTIFICATE & THING
+--------------------------------------------------------------------------------
+- Go to Security -> Policies -> Create policy
+- Policy Name : unoq_edge_gateway_policy
+- Policy JSON (replace <AWS_REGION> and <AWS_ACCOUNT_ID> with your values):
+
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "iot:Connect",
+      "Resource": "arn:aws:iot:<AWS_REGION>:<AWS_ACCOUNT_ID>:client/unoq_gateway_01"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iot:Publish",
+      "Resource": [
+        "arn:aws:iot:<AWS_REGION>:<AWS_ACCOUNT_ID>:topic/unoq/unoq_gateway_01/telemetry/*",
+        "arn:aws:iot:<AWS_REGION>:<AWS_ACCOUNT_ID>:topic/unoq/unoq_gateway_01/alerts/*",
+        "arn:aws:iot:<AWS_REGION>:<AWS_ACCOUNT_ID>:topic/unoq/unoq_gateway_01/status/devices"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iot:Subscribe",
+      "Resource": [
+        "arn:aws:iot:<AWS_REGION>:<AWS_ACCOUNT_ID>:topicfilter/unoq/unoq_gateway_01/cmd/+"
+      ]
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iot:Receive",
+      "Resource": [
+        "arn:aws:iot:<AWS_REGION>:<AWS_ACCOUNT_ID>:topic/unoq/unoq_gateway_01/cmd/*"
+      ]
+    }
+  ]
+}
+
+- Attach policy "unoq_edge_gateway_policy" to the certificate.
+- Attach the certificate to Thing "unoQ_edge_gateway".
+- Activate the certificate.
+
+
+4. COPY CERTIFICATES ONTO UNO Q
+--------------------------------------------------------------------------------
+Copy the three files into a protected directory on UNO Q:
+  /home/arduino/.aws_iot_certs/
+
+Expected files and permissions on UNO Q:
+  chmod 700 /home/arduino/.aws_iot_certs
+  chmod 644 /home/arduino/.aws_iot_certs/AmazonRootCA1.pem
+  chmod 644 /home/arduino/.aws_iot_certs/device_certificate.pem.crt
+  chmod 600 /home/arduino/.aws_iot_certs/private.pem.key
+
+Verify TLS 1.2 handshake from UNO Q:
+  openssl s_client \
+    -connect <AWS_IOT_ENDPOINT>:8883 \
+    -servername <AWS_IOT_ENDPOINT> \
+    -CAfile /home/arduino/.aws_iot_certs/AmazonRootCA1.pem \
+    -cert /home/arduino/.aws_iot_certs/device_certificate.pem.crt \
+    -key /home/arduino/.aws_iot_certs/private.pem.key \
+    -tls1_2
+Expected: "Verify return code: 0 (ok)".
+
+
+5. UNO Q BRIDGE FORMULATION (unoQ_aws_bridge)
+--------------------------------------------------------------------------------
+Architecture:
+  [Field Devices] -> [Mosquitto] -> [unoq_aws_bridge] ==(TLS 1.2 mTLS:8883)==> [AWS IoT Core]
+                                           |
+                                    [SQLite aws_outbox] (offline store-and-forward)
+
+Deployment & configuration steps on UNO Q:
+1) Run deployment/update script:
+     cd /home/arduino/unoq_edge_gateway
+     bash scripts/deployment/update_unoq.sh
+   - Automatically syncs /home/arduino/.aws_iot_certs/* into gitignored
+     <REPO_ROOT>/aws_secrets/ (mode 0600, owner 10001:10001) so the non-root
+     unoq_aws_bridge container can read them securely.
+   - Builds and starts container "unoq_aws_bridge" (unoQ_aws_bridge/Dockerfile).
+
+2) Set real endpoint in /home/arduino/unoq_edge_gateway/unoQ_docker/compose/.env:
+     AWS_IOT_ENABLED=true
+     AWS_IOT_ENDPOINT=<AWS_IOT_ENDPOINT>
+     AWS_IOT_PORT=8883
+     AWS_IOT_CLIENT_ID=unoq_gateway_01
+     AWS_IOT_TOPIC_PREFIX=unoq/unoq_gateway_01
+     AWS_CERTS_HOST_DIR=../../aws_secrets
+
+3) Recreate aws_bridge and inspect logs:
+     cd /home/arduino/unoq_edge_gateway/unoQ_docker/compose
+     docker compose up -d --no-deps aws_bridge
+     docker logs -f unoq_aws_bridge
+   Expected:
+     "Connected to local Mosquitto (mosquitto:1883)"
+     "Connected to AWS IoT Core; subscribed to unoq/unoq_gateway_01/cmd/+"
+
+
+6. UPLINK & DOWNLINK TOPICS
+--------------------------------------------------------------------------------
+Uplink (UNO Q -> AWS IoT Core):
+  - Telemetry : unoq/unoq_gateway_01/telemetry/<device_id>
+  - Alerts    : unoq/unoq_gateway_01/alerts/<device_id>
+  - LWT/Status: unoq/unoq_gateway_01/status/devices
+
+Downlink (AWS IoT Core -> UNO Q -> Field Device):
+  - Command   : unoq/unoq_gateway_01/cmd/<device_id>
+    (unoq_aws_bridge forwards payload to http://gateway:8090/devices/<device_id>/cmd)
+
+
+7. VERIFICATION ON AWS IOT CORE (MQTT TEST CLIENT)
+--------------------------------------------------------------------------------
+7.1 Uplink Verification:
+  - Open AWS IoT Core -> Test -> MQTT test client -> Subscribe to topic "#".
+  - Confirmed live JSON telemetry arriving from:
+      - sensor_582abd7754e8        (MQTT TLS)
+      - modbus_slave_1             (Modbus RTU -> STM32 -> RouterBridge -> Gateway)
+      - 4ch_relay_v1_c05d89f5ad58  (MQTT TLS)
+
+7.2 Downlink Control Verification:
+  - Published command from AWS MQTT test client:
+      Topic  : unoq/unoq_gateway_01/cmd/4ch_relay_v1_c05d89f5ad58
+      Payload: {"relay2": "off"}
+  - Verified hardware executed command and returned updated state on uplink:
+      Topic  : unoq/unoq_gateway_01/telemetry/4ch_relay_v1_c05d89f5ad58
+      Payload: { ..., "relay_2": 0, "relay_status": [0, 0, 1, 1], ... }
+================================================================================

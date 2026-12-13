@@ -1,0 +1,277 @@
+================================================================================
+AWS EXECUTION GUIDE - TASK 02 (aws02.txt)
+Batch Factory Telemetry into Amazon S3 via IoT Rule, SQS, and Lambda (GZIP)
+================================================================================
+NOTE: All AWS account IDs and credentials in this guide are replaced with
+      placeholders (<AWS_ACCOUNT_ID>, <AWS_REGION>). Resource names are kept
+      as configured. Never commit real AWS account IDs or credentials.
+================================================================================
+
+ARCHITECTURE OVERVIEW
+--------------------------------------------------------------------------------
+  UNO Q Edge Gateway
+    |  (TLS 1.2 mTLS, topic: unoq/unoq_gateway_01/telemetry/<device_id>)
+    v
+  AWS IoT Core
+    |  (IoT Rule: unoq_telemetry_processing_rule)
+    v
+  Amazon SQS Standard Queue (unoq_telemetry_queue + DLQ: unoq_factory_dlq)
+    |  (Batching window: 300s, Batch size: 100, ReportBatchItemFailures)
+    v
+  AWS Lambda (unoq_telemetry_batch_processor, Python 3.12)
+    |  (JSON Lines + GZIP compression)
+    v
+  Amazon S3 (unoq-edge-gateway-telemetry/factory_01/production_unit_01/telemetry/)
+
+Summary Configuration:
+  - SQS                  : Standard queue (with Dead-Letter Queue)
+  - Lambda batching      : 300 seconds window, 100 messages max batch size
+  - S3 target object size: ~100 KB (or all messages per 300s window)
+  - S3 format            : JSON Lines (.jsonl.gz), GZIP compressed
+  - S3 bucket            : unoq-edge-gateway-telemetry
+
+
+STEP 01 - CREATE AMAZON S3 BUCKET
+--------------------------------------------------------------------------------
+- Bucket Name          : unoq-edge-gateway-telemetry
+- Bucket Type          : General purpose
+- Object Ownership     : Bucket owner enforced (ACLs disabled)
+- Versioning           : Disabled
+- Block Public Access  : Block all public access (Enabled)
+
+
+STEP 02 - CREATE SQS DEAD-LETTER QUEUE & MAIN STANDARD QUEUE
+--------------------------------------------------------------------------------
+2.1 Dead-Letter Queue (DLQ):
+  - Type                      : Standard
+  - Name                      : unoq_factory_dlq
+  - Visibility timeout        : 30 seconds
+  - Message retention period  : 14 days
+  - Delivery delay            : 0 seconds
+  - Maximum message size      : 1024 KiB
+  - Receive message wait time : 0 seconds
+  - Encryption                : SSE-SQS (Enabled)
+  - Access policy             : Default
+  - Redrive allow policy      : Default
+  - Queue ARN                 : arn:aws:sqs:<AWS_REGION>:<AWS_ACCOUNT_ID>:unoq_factory_dlq
+
+2.2 Main Telemetry Queue:
+  - Type                      : Standard
+  - Name                      : unoq_telemetry_queue
+  - Visibility timeout        : 900 seconds
+      (Recommended >= 6x Lambda timeout + batching window = 6*60 + 300 = 660s)
+  - Message retention period  : 4 days
+  - Delivery delay            : 0 seconds
+  - Maximum message size      : 1024 KiB
+  - Receive message wait time : 20 seconds (Long polling)
+  - Encryption                : SSE-SQS (Enabled)
+  - Dead-letter queue         : unoq_factory_dlq (arn_unoq_factory_dlq)
+  - Maximum receives          : 5
+
+
+STEP 03 - CREATE IAM ROLE FOR AWS IOT CORE -> SQS DELIVERY
+--------------------------------------------------------------------------------
+- IAM -> Roles -> Create role -> Custom trust policy
+- Role Name : unoq_iot_sqs_delivery_role
+
+Custom Trust Policy JSON:
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowSpecificIoTRule",
+      "Effect": "Allow",
+      "Principal": {
+        "Service": "iot.amazonaws.com"
+      },
+      "Action": "sts:AssumeRole",
+      "Condition": {
+        "StringEquals": {
+          "aws:SourceAccount": "<AWS_ACCOUNT_ID>"
+        },
+        "ArnLike": {
+          "aws:SourceArn": "arn:aws:iot:<AWS_REGION>:<AWS_ACCOUNT_ID>:rule/unoq_telemetry_processing_rule"
+        }
+      }
+    }
+  ]
+}
+
+Inline Permissions Policy (unoq_iot_sqs_send_policy):
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowSendTelemetryToSQS",
+      "Effect": "Allow",
+      "Action": [
+        "sqs:SendMessage"
+      ],
+      "Resource": "arn:aws:sqs:<AWS_REGION>:<AWS_ACCOUNT_ID>:unoq_telemetry_queue"
+    }
+  ]
+}
+
+
+STEP 04 - CREATE AWS IOT CORE RULE
+--------------------------------------------------------------------------------
+- Rule Name     : unoq_telemetry_processing_rule
+- SQL Statement :
+    SELECT *
+    FROM 'unoq/unoq_gateway_01/telemetry/+'
+- Action        : Send a message to an SQS queue
+- SQS Queue     : unoq_telemetry_queue
+- IAM Role      : unoq_iot_sqs_delivery_role
+
+
+STEP 05 - CREATE IAM ROLE FOR LAMBDA BATCH PROCESSOR
+--------------------------------------------------------------------------------
+- IAM -> Roles -> Create role -> Custom trust policy
+- Role Name : unoq_telemetry_batch_lambda_role
+
+Trust Policy JSON:
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Service": "lambda.amazonaws.com"
+      },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}
+
+Inline Permissions Policy (unoq_telemetry_batch_lambda_policy):
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadTelemetryQueue",
+      "Effect": "Allow",
+      "Action": [
+        "sqs:ReceiveMessage",
+        "sqs:DeleteMessage",
+        "sqs:GetQueueAttributes",
+        "sqs:ChangeMessageVisibility"
+      ],
+      "Resource": "arn:aws:sqs:<AWS_REGION>:<AWS_ACCOUNT_ID>:unoq_telemetry_queue"
+    },
+    {
+      "Sid": "WriteTelemetryToS3",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::unoq-edge-gateway-telemetry/factory_01/production_unit_01/telemetry/*"
+    },
+    {
+      "Sid": "WriteLambdaLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogGroup",
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
+
+
+STEP 06 - CREATE LAMBDA FUNCTION & EXECUTION SETTINGS
+--------------------------------------------------------------------------------
+- Function Name  : unoq_telemetry_batch_processor
+- Authoring      : Author from scratch
+- Runtime        : Python 3.12
+- Architecture   : x86_64
+- Execution Role : Use an existing role -> unoq_telemetry_batch_lambda_role
+- General Configuration:
+    - Memory  : 256 MB
+    - Timeout : 1 min 0 sec (60 seconds)
+
+
+STEP 07 - ADD SQS TRIGGER TO LAMBDA
+--------------------------------------------------------------------------------
+- Trigger Source              : SQS
+- SQS Queue                   : unoq_telemetry_queue
+- Batch size                  : 100
+- Batching window             : 300 seconds
+- Enable trigger              : Checked
+- Report batch item failures  : Enabled (ReportBatchItemFailures)
+
+
+STEP 08 - LAMBDA FUNCTION CODE (lambda_function.py)
+--------------------------------------------------------------------------------
+import json
+import gzip
+import boto3
+import uuid
+from datetime import datetime, timezone
+
+s3 = boto3.client("s3")
+
+BUCKET_NAME = "unoq-edge-gateway-telemetry"
+S3_PREFIX = "factory_01/production_unit_01/telemetry/"
+
+
+def lambda_handler(event, context):
+    records = event.get("Records", [])
+    batch_item_failures = []
+
+    if not records:
+        return {"batchItemFailures": []}
+
+    try:
+        lines = []
+        for record in records:
+            payload = json.loads(record["body"])
+            lines.append(json.dumps(payload, separators=(",", ":")))
+
+        data = ("\n".join(lines) + "\n").encode("utf-8")
+        compressed_data = gzip.compress(data)
+
+        now = datetime.now(timezone.utc)
+        batch_id = uuid.uuid4().hex
+
+        s3_key = (
+            f"{S3_PREFIX}"
+            f"year={now:%Y}/month={now:%m}/day={now:%d}/"
+            f"batch_{now:%Y%m%dT%H%M%SZ}_{batch_id}.jsonl.gz"
+        )
+
+        s3.put_object(
+            Bucket=BUCKET_NAME,
+            Key=s3_key,
+            Body=compressed_data,
+            ContentType="application/x-ndjson",
+            ContentEncoding="gzip",
+        )
+
+        print(f"Uploaded {len(records)} messages to s3://{BUCKET_NAME}/{s3_key}")
+        print(f"Uncompressed size: {len(data)} bytes")
+        print(f"Compressed size: {len(compressed_data)} bytes")
+
+    except Exception as error:
+        print(f"Batch processing failed: {error}")
+        batch_item_failures = [
+            {"itemIdentifier": record["messageId"]}
+            for record in records
+        ]
+
+    return {"batchItemFailures": batch_item_failures}
+
+
+STEP 09 - END-TO-END VERIFICATION
+--------------------------------------------------------------------------------
+1. Power on UNO Q and ensure Docker stack is running:
+     cd /home/arduino/unoq_edge_gateway/unoQ_docker/compose && docker compose up -d
+2. AWS IoT Core -> MQTT test client -> subscribe to "#" and confirm telemetry
+   arrives on unoq/unoq_gateway_01/telemetry/<device_id>.
+3. Amazon SQS -> unoq_telemetry_queue -> Monitoring: confirm messages sent &
+   received.
+4. CloudWatch Logs -> /aws/lambda/unoq_telemetry_batch_processor: confirm batch
+   uploads and compression stats.
+5. Amazon S3 -> unoq-edge-gateway-telemetry/factory_01/production_unit_01/telemetry/
+   year=YYYY/month=MM/day=DD/: confirm .jsonl.gz batch files are created every
+   ~300 seconds.
+================================================================================
