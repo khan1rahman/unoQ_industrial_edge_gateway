@@ -42,6 +42,9 @@ export default function SystemPage() {
   const [privateKeyFile, setPrivateKeyFile] = useState<File | null>(null);
   const [publicKeyFile, setPublicKeyFile] = useState<File | null>(null);
   const [uploadingCerts, setUploadingCerts] = useState(false);
+  const [savingCloud, setSavingCloud] = useState(false);
+  const [cloudMsg, setCloudMsg] = useState("");
+  const [cloudError, setCloudError] = useState(false);
 
   const loadGit = useCallback(async () => {
     try {
@@ -117,28 +120,41 @@ export default function SystemPage() {
 
   async function saveCloud(e: React.FormEvent) {
     e.preventDefault();
-    await apiFetch("/api/system/cloud", {
-      method: "PUT",
-      body: JSON.stringify({
-        ec2_api_url: ec2Url,
-        aws_iot_endpoint: awsEndpoint,
-        aws_iot_port: Number(awsPort) || 8883,
-        aws_iot_client_id: awsClientId,
-        aws_iot_topic_prefix: awsTopicPrefix,
-        aws_iot_enabled: awsEnabled,
-        sync_enabled: syncEnabled,
-      }),
-    });
-    setUpdateMsg("Cloud & AWS IoT Core settings saved. Bridge reloads within 5 seconds.");
-    loadCloud(false);
+    setSavingCloud(true);
+    setCloudError(false);
+    setCloudMsg("");
+    try {
+      await apiFetch("/api/system/cloud", {
+        method: "PUT",
+        body: JSON.stringify({
+          ec2_api_url: ec2Url,
+          aws_iot_endpoint: awsEndpoint,
+          aws_iot_port: Number(awsPort) || 8883,
+          aws_iot_client_id: awsClientId,
+          aws_iot_topic_prefix: awsTopicPrefix,
+          aws_iot_enabled: awsEnabled,
+          sync_enabled: syncEnabled,
+        }),
+      });
+      setCloudMsg("Cloud & AWS IoT Core settings saved. Bridge reloads within 5 seconds.");
+      loadCloud(false);
+    } catch (err) {
+      setCloudError(true);
+      setCloudMsg(err instanceof Error ? err.message : "Failed to save Cloud & AWS settings.");
+    } finally {
+      setSavingCloud(false);
+    }
   }
 
   async function uploadCerts() {
     if (!rootCaFile && !deviceCertFile && !privateKeyFile && !publicKeyFile) {
-      setUpdateMsg("Select at least one certificate or key file to upload.");
+      setCloudError(true);
+      setCloudMsg("Select at least one certificate or key file to upload.");
       return;
     }
     setUploadingCerts(true);
+    setCloudError(false);
+    setCloudMsg("");
     try {
       const body = {
         root_ca: rootCaFile ? await rootCaFile.text() : "",
@@ -155,10 +171,11 @@ export default function SystemPage() {
       setDeviceCertFile(null);
       setPrivateKeyFile(null);
       setPublicKeyFile(null);
-      setUpdateMsg(`Uploaded AWS files: ${(res.saved_files || []).join(", ")}`);
+      setCloudMsg(`Uploaded AWS files: ${(res.saved_files || []).join(", ")}`);
       loadCloud(false);
     } catch (err) {
-      setUpdateMsg(err instanceof Error ? err.message : "Failed to upload AWS certificates.");
+      setCloudError(true);
+      setCloudMsg(err instanceof Error ? err.message : "Failed to upload AWS certificates.");
     } finally {
       setUploadingCerts(false);
     }
@@ -279,11 +296,28 @@ export default function SystemPage() {
             </label>
           </div>
 
+          {cloudMsg && (
+            <div
+              style={{
+                fontSize: "0.82rem",
+                padding: "8px 10px",
+                borderRadius: 10,
+                border: `1px solid ${cloudError ? "rgba(248,113,113,0.55)" : "var(--mint-bright)"}`,
+                color: cloudError ? "var(--danger)" : "var(--mint-bright)",
+                background: "rgba(0,0,0,0.22)",
+              }}
+            >
+              {cloudMsg}
+            </div>
+          )}
+
           <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", flexWrap: "wrap" }}>
             <button type="button" className="glass-btn" disabled={uploadingCerts} onClick={uploadCerts}>
               {uploadingCerts ? "Uploading..." : "Upload Certificates & Keys"}
             </button>
-            <button type="submit" className="glass-btn primary">Save Cloud &amp; AWS Config</button>
+            <button type="submit" className="glass-btn primary" disabled={savingCloud}>
+              {savingCloud ? "Saving..." : "Save Cloud & AWS Config"}
+            </button>
           </div>
         </form>
       </div>
