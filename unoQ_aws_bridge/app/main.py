@@ -92,6 +92,18 @@ class OutboxDB:
             row = conn.execute("SELECT COUNT(*) FROM aws_outbox").fetchone()
         return int(row[0]) if row else 0
 
+    def get_cloud_settings(self) -> dict[str, str]:
+        with self._lock, self._connect() as conn:
+            table = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='gateway_settings'"
+            ).fetchone()
+            if not table:
+                return {}
+            rows = conn.execute(
+                "SELECT key, value FROM gateway_settings WHERE key LIKE 'cloud_%'"
+            ).fetchall()
+        return {str(r["key"]): str(r["value"]) for r in rows}
+
 
 class AwsBridgeService:
     """Bridges local Mosquitto validated/alerts/LWT topics with AWS IoT Core over mTLS."""
@@ -136,10 +148,56 @@ class AwsBridgeService:
         self._local_client.on_message = self._on_local_message
 
         self._aws_client: mqtt.Client | None = None
+        self._active_signature: tuple[Any, ...] | None = None
+        self._load_runtime_config()
 
     @staticmethod
     def _pick_existing(primary: Path, fallback: Path) -> Path:
         return primary if primary.is_file() else fallback
+
+    def _load_runtime_config(self) -> tuple[Any, ...]:
+        db_cfg = self.outbox.get_cloud_settings()
+        env_enabled = os.getenv("AWS_IOT_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+        raw_enabled = db_cfg.get("cloud_aws_iot_enabled")
+        self.enabled = env_enabled if raw_enabled is None else raw_enabled.strip().lower() in ("1", "true", "yes")
+
+        db_endpoint = db_cfg.get("cloud_aws_iot_endpoint", "").strip()
+        self.aws_endpoint = db_endpoint or os.getenv("AWS_IOT_ENDPOINT", "").strip()
+
+        raw_port = db_cfg.get("cloud_aws_iot_port", "").strip() or os.getenv("AWS_IOT_PORT", "8883")
+        try:
+            self.aws_port = int(raw_port)
+        except ValueError:
+            self.aws_port = 8883
+
+        self.aws_client_id = (
+            db_cfg.get("cloud_aws_iot_client_id", "").strip()
+            or os.getenv("AWS_IOT_CLIENT_ID", "unoq_gateway_01").strip()
+        )
+        self.aws_prefix = (
+            db_cfg.get("cloud_aws_iot_topic_prefix", "").strip()
+            or os.getenv("AWS_IOT_TOPIC_PREFIX", "unoq/unoq_gateway_01").strip()
+        ).rstrip("/")
+
+        self.ca_file = self.certs_dir / "AmazonRootCA1.pem"
+        self.cert_file = self._pick_existing(
+            self.certs_dir / "device_certificate.pem.crt",
+            self.certs_dir / "device.pem.crt",
+        )
+        self.key_file = self.certs_dir / "private.pem.key"
+
+        mtimes = tuple(
+            int(p.stat().st_mtime_ns) if p.is_file() else 0
+            for p in (self.ca_file, self.cert_file, self.key_file)
+        )
+        return (
+            self.enabled,
+            self.aws_endpoint,
+            self.aws_port,
+            self.aws_client_id,
+            self.aws_prefix,
+            mtimes,
+        )
 
     def _certs_ready(self) -> bool:
         for p in (self.ca_file, self.cert_file, self.key_file):
@@ -156,11 +214,14 @@ class AwsBridgeService:
             return False
         return self._certs_ready()
 
-    def start(self) -> None:
-        self._local_client.reconnect_delay_set(min_delay=1, max_delay=15)
-        self._local_client.connect_async(self.local_host, self.local_port, keepalive=30)
-        self._local_client.loop_start()
-
+    def _apply_config(self) -> None:
+        sig = self._load_runtime_config()
+        if sig == self._active_signature and self._aws_client is not None:
+            return
+        if sig == self._active_signature and self.mode == "standby":
+            return
+        self._active_signature = sig
+        self._stop_aws_client()
         if self._aws_configured():
             self.mode = "active"
             self._start_aws_client()
@@ -173,7 +234,32 @@ class AwsBridgeService:
                 self._certs_ready(),
             )
 
+    def _stop_aws_client(self) -> None:
+        self.aws_connected.clear()
+        if self._aws_client:
+            try:
+                self._aws_client.loop_stop()
+                self._aws_client.disconnect()
+            except Exception:
+                pass
+            self._aws_client = None
+
+    def _watch_config_loop(self) -> None:
+        while not self._stop.wait(5.0):
+            try:
+                self._apply_config()
+            except Exception as exc:
+                logger.warning("Config reload error: %s", exc)
+
+    def start(self) -> None:
+        self._local_client.reconnect_delay_set(min_delay=1, max_delay=15)
+        self._local_client.connect_async(self.local_host, self.local_port, keepalive=30)
+        self._local_client.loop_start()
+
+        self._apply_config()
+
         threading.Thread(target=self._flush_outbox_loop, daemon=True, name="aws-outbox-flush").start()
+        threading.Thread(target=self._watch_config_loop, daemon=True, name="aws-config-watch").start()
 
     def _start_aws_client(self) -> None:
         client = mqtt.Client(
@@ -320,7 +406,7 @@ def start_health_server(bridge: AwsBridgeService) -> ThreadingHTTPServer:
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", 8095), Handler)
+    server = ThreadingHTTPServer(("0.0.0.0", 8095), Handler)
     threading.Thread(target=server.serve_forever, daemon=True, name="aws-health").start()
     return server
 

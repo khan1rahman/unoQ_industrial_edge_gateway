@@ -2,10 +2,38 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request
+import os
+from pathlib import Path
+
+from fastapi import APIRouter, HTTPException, Request
+import httpx
 from pydantic import BaseModel
 
 router = APIRouter(prefix="/api/system", tags=["system"])
+
+_MAX_PEM_BYTES = 65536
+
+
+def _certs_dir() -> Path:
+    return Path(os.getenv("AWS_CERTS_CONTAINER_DIR", "/etc/aws_iot_certs"))
+
+
+def _is_valid_pem_file(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    return "-----BEGIN " in text and "<PASTE YOUR" not in text
+
+
+def _cert_status() -> dict[str, bool]:
+    d = _certs_dir()
+    return {
+        "root_ca": _is_valid_pem_file(d / "AmazonRootCA1.pem"),
+        "device_cert": _is_valid_pem_file(d / "device_certificate.pem.crt")
+        or _is_valid_pem_file(d / "device.pem.crt"),
+        "private_key": _is_valid_pem_file(d / "private.pem.key"),
+        "public_key": _is_valid_pem_file(d / "public.pem.key"),
+    }
 
 
 class GitConfigBody(BaseModel):
@@ -19,7 +47,18 @@ class GitConfigBody(BaseModel):
 class CloudSyncBody(BaseModel):
     ec2_api_url: str = ""
     aws_iot_endpoint: str = ""
+    aws_iot_port: int = 8883
+    aws_iot_client_id: str = "unoq_gateway_01"
+    aws_iot_topic_prefix: str = "unoq/unoq_gateway_01"
+    aws_iot_enabled: bool = False
     sync_enabled: bool = False
+
+
+class AwsCertsBody(BaseModel):
+    root_ca: str = ""
+    device_cert: str = ""
+    private_key: str = ""
+    public_key: str = ""
 
 
 class UpdaterStatusBody(BaseModel):
@@ -124,21 +163,80 @@ async def report_git_update_status(body: UpdaterStatusBody, request: Request) ->
 @router.get("/cloud")
 async def get_cloud_config(request: Request) -> dict:
     cfg = request.app.state.db.get_settings_group("cloud_")
+    env_endpoint = os.getenv("AWS_IOT_ENDPOINT", "").strip()
+    if env_endpoint.startswith("change_me"):
+        env_endpoint = ""
+    env_enabled = os.getenv("AWS_IOT_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+    aws_enabled_raw = cfg.get("aws_iot_enabled")
+    aws_enabled = env_enabled if aws_enabled_raw is None else aws_enabled_raw.lower() == "true"
+
+    bridge_health: dict = {"mode": "unknown", "aws_connected": False, "local_mqtt": False, "outbox_pending": 0}
+    health_url = os.getenv("AWS_BRIDGE_HEALTH_URL", "http://aws_bridge:8095/health")
+    try:
+        async with httpx.AsyncClient(timeout=1.5) as client:
+            resp = await client.get(health_url)
+            if resp.status_code == 200:
+                bridge_health = resp.json()
+    except Exception:
+        pass
+
     return {
         "ec2_api_url": cfg.get("ec2_api_url", ""),
-        "aws_iot_endpoint": cfg.get("aws_iot_endpoint", ""),
+        "aws_iot_endpoint": cfg.get("aws_iot_endpoint", "") or env_endpoint,
+        "aws_iot_port": int(cfg.get("aws_iot_port") or os.getenv("AWS_IOT_PORT", "8883")),
+        "aws_iot_client_id": cfg.get("aws_iot_client_id") or os.getenv("AWS_IOT_CLIENT_ID", "unoq_gateway_01"),
+        "aws_iot_topic_prefix": cfg.get("aws_iot_topic_prefix") or os.getenv("AWS_IOT_TOPIC_PREFIX", "unoq/unoq_gateway_01"),
+        "aws_iot_enabled": aws_enabled,
         "sync_enabled": cfg.get("sync_enabled", "false").lower() == "true",
+        "certs": _cert_status(),
+        "bridge": bridge_health,
     }
 
 
 @router.put("/cloud")
 async def save_cloud_config(body: CloudSyncBody, request: Request) -> dict:
+    port = body.aws_iot_port if 1 <= body.aws_iot_port <= 65535 else 8883
     request.app.state.db.set_settings_group(
         "cloud_",
         {
             "ec2_api_url": body.ec2_api_url.strip(),
             "aws_iot_endpoint": body.aws_iot_endpoint.strip(),
+            "aws_iot_port": str(port),
+            "aws_iot_client_id": body.aws_iot_client_id.strip() or "unoq_gateway_01",
+            "aws_iot_topic_prefix": body.aws_iot_topic_prefix.strip().rstrip("/") or "unoq/unoq_gateway_01",
+            "aws_iot_enabled": "true" if body.aws_iot_enabled else "false",
             "sync_enabled": "true" if body.sync_enabled else "false",
         },
     )
     return {"status": "saved"}
+
+
+@router.post("/aws/certs")
+async def upload_aws_certs(body: AwsCertsBody) -> dict:
+    files = {
+        "AmazonRootCA1.pem": body.root_ca.strip(),
+        "device_certificate.pem.crt": body.device_cert.strip(),
+        "private.pem.key": body.private_key.strip(),
+        "public.pem.key": body.public_key.strip(),
+    }
+    provided = {name: content for name, content in files.items() if content}
+    if not provided:
+        raise HTTPException(status_code=400, detail="No certificate or key files provided")
+
+    certs_dir = _certs_dir()
+    certs_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[str] = []
+    for filename, content in provided.items():
+        if len(content.encode("utf-8")) > _MAX_PEM_BYTES:
+            raise HTTPException(status_code=400, detail=f"{filename} exceeds 64 KB limit")
+        if "-----BEGIN " not in content or "-----END " not in content:
+            raise HTTPException(status_code=400, detail=f"{filename} does not look like a valid PEM file")
+        target = certs_dir / filename
+        target.write_text(content + "\n", encoding="utf-8")
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+        saved.append(filename)
+
+    return {"status": "saved", "saved_files": saved, "certs": _cert_status()}

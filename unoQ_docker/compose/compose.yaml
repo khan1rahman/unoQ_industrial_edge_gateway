@@ -226,8 +226,16 @@ services:
       MQTT_BROKER_PORT: ${MQTT_BROKER_PORT:-1883}
       MQTT_BROKER_USERNAME: ${MQTT_GATEWAY_USERNAME:?Set MQTT_GATEWAY_USERNAME in .env}
       MQTT_BROKER_PASSWORD: ${MQTT_GATEWAY_PASSWORD:?Set MQTT_GATEWAY_PASSWORD in .env}
+      AWS_CERTS_CONTAINER_DIR: /etc/aws_iot_certs
+      AWS_BRIDGE_HEALTH_URL: http://aws_bridge:8095/health
+      AWS_IOT_ENABLED: ${AWS_IOT_ENABLED:-false}
+      AWS_IOT_ENDPOINT: ${AWS_IOT_ENDPOINT:-change_me_aws_iot_endpoint}
+      AWS_IOT_PORT: ${AWS_IOT_PORT:-8883}
+      AWS_IOT_CLIENT_ID: ${AWS_IOT_CLIENT_ID:-unoq_gateway_01}
+      AWS_IOT_TOPIC_PREFIX: ${AWS_IOT_TOPIC_PREFIX:-unoq/unoq_gateway_01}
     volumes:
       - ../../unoQ_gateway/data:/var/lib/unoq_gateway
+      - ${AWS_CERTS_HOST_DIR:-../../aws_secrets}:/etc/aws_iot_certs
     healthcheck:
       test:
         [

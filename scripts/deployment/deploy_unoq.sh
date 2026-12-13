@@ -211,10 +211,12 @@ sync_aws_certs_dir() {
     local f
     for f in AmazonRootCA1.pem device_certificate.pem.crt device.pem.crt private.pem.key public.pem.key; do
       if [ -f "${src_dir}/${f}" ]; then
-        run_privileged install -o 10001 -g 10001 -m 0600 "${src_dir}/${f}" "${dst_dir}/${f}"
+        if [ ! -f "${dst_dir}/${f}" ] || grep -q "<PASTE YOUR" "${dst_dir}/${f}" 2>/dev/null; then
+          run_privileged install -o 10001 -g 10001 -m 0600 "${src_dir}/${f}" "${dst_dir}/${f}"
+        fi
       fi
     done
-    log_info "Synced AWS IoT certificates from ${src_dir} to ${dst_dir} (mode 0600, owner 10001:10001)."
+    log_info "Verified AWS IoT certificates in ${dst_dir} (mode 0600, owner 10001:10001)."
   fi
 }
 

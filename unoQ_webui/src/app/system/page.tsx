@@ -19,7 +19,29 @@ export default function SystemPage() {
 
   const [ec2Url, setEc2Url] = useState("");
   const [awsEndpoint, setAwsEndpoint] = useState("");
+  const [awsPort, setAwsPort] = useState("8883");
+  const [awsClientId, setAwsClientId] = useState("unoq_gateway_01");
+  const [awsTopicPrefix, setAwsTopicPrefix] = useState("unoq/unoq_gateway_01");
+  const [awsEnabled, setAwsEnabled] = useState(false);
   const [syncEnabled, setSyncEnabled] = useState(false);
+
+  const [certsStatus, setCertsStatus] = useState({
+    root_ca: false,
+    device_cert: false,
+    private_key: false,
+    public_key: false,
+  });
+  const [bridgeStatus, setBridgeStatus] = useState({
+    mode: "unknown",
+    aws_connected: false,
+    local_mqtt: false,
+    outbox_pending: 0,
+  });
+  const [rootCaFile, setRootCaFile] = useState<File | null>(null);
+  const [deviceCertFile, setDeviceCertFile] = useState<File | null>(null);
+  const [privateKeyFile, setPrivateKeyFile] = useState<File | null>(null);
+  const [publicKeyFile, setPublicKeyFile] = useState<File | null>(null);
+  const [uploadingCerts, setUploadingCerts] = useState(false);
 
   const loadGit = useCallback(async () => {
     try {
@@ -36,14 +58,31 @@ export default function SystemPage() {
     }
   }, []);
 
+  const loadCloud = useCallback(async (populateFields: boolean) => {
+    try {
+      const c = await apiFetch("/api/system/cloud");
+      if (populateFields) {
+        setEc2Url(c.ec2_api_url || "");
+        setAwsEndpoint(c.aws_iot_endpoint || "");
+        setAwsPort(String(c.aws_iot_port || 8883));
+        setAwsClientId(c.aws_iot_client_id || "unoq_gateway_01");
+        setAwsTopicPrefix(c.aws_iot_topic_prefix || "unoq/unoq_gateway_01");
+        setAwsEnabled(Boolean(c.aws_iot_enabled));
+        setSyncEnabled(Boolean(c.sync_enabled));
+      }
+      if (c.certs) setCertsStatus(c.certs);
+      if (c.bridge) setBridgeStatus(c.bridge);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     loadGit();
-    apiFetch("/api/system/cloud").then((c) => {
-      setEc2Url(c.ec2_api_url || "");
-      setAwsEndpoint(c.aws_iot_endpoint || "");
-      setSyncEnabled(Boolean(c.sync_enabled));
-    }).catch(() => {});
-  }, [loadGit]);
+    loadCloud(true);
+    const timer = setInterval(() => loadCloud(false), 5000);
+    return () => clearInterval(timer);
+  }, [loadGit, loadCloud]);
 
   useEffect(() => {
     if (updateStatus !== "requested" && updateStatus !== "updating") return;
@@ -80,9 +119,49 @@ export default function SystemPage() {
     e.preventDefault();
     await apiFetch("/api/system/cloud", {
       method: "PUT",
-      body: JSON.stringify({ ec2_api_url: ec2Url, aws_iot_endpoint: awsEndpoint, sync_enabled: syncEnabled }),
+      body: JSON.stringify({
+        ec2_api_url: ec2Url,
+        aws_iot_endpoint: awsEndpoint,
+        aws_iot_port: Number(awsPort) || 8883,
+        aws_iot_client_id: awsClientId,
+        aws_iot_topic_prefix: awsTopicPrefix,
+        aws_iot_enabled: awsEnabled,
+        sync_enabled: syncEnabled,
+      }),
     });
-    setUpdateMsg("Cloud sync settings saved.");
+    setUpdateMsg("Cloud & AWS IoT Core settings saved. Bridge reloads within 5 seconds.");
+    loadCloud(false);
+  }
+
+  async function uploadCerts() {
+    if (!rootCaFile && !deviceCertFile && !privateKeyFile && !publicKeyFile) {
+      setUpdateMsg("Select at least one certificate or key file to upload.");
+      return;
+    }
+    setUploadingCerts(true);
+    try {
+      const body = {
+        root_ca: rootCaFile ? await rootCaFile.text() : "",
+        device_cert: deviceCertFile ? await deviceCertFile.text() : "",
+        private_key: privateKeyFile ? await privateKeyFile.text() : "",
+        public_key: publicKeyFile ? await publicKeyFile.text() : "",
+      };
+      const res = await apiFetch("/api/system/aws/certs", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      if (res.certs) setCertsStatus(res.certs);
+      setRootCaFile(null);
+      setDeviceCertFile(null);
+      setPrivateKeyFile(null);
+      setPublicKeyFile(null);
+      setUpdateMsg(`Uploaded AWS files: ${(res.saved_files || []).join(", ")}`);
+      loadCloud(false);
+    } catch (err) {
+      setUpdateMsg(err instanceof Error ? err.message : "Failed to upload AWS certificates.");
+    } finally {
+      setUploadingCerts(false);
+    }
   }
 
   return (
@@ -140,15 +219,71 @@ export default function SystemPage() {
         </form>
 
         <form className="glass-card" onSubmit={saveCloud} style={{ display: "grid", gap: 10 }}>
-          <h3 style={{ margin: 0, color: "var(--mint-bright)" }}>EC2 &amp; AWS IoT Core Sync</h3>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <h3 style={{ margin: 0, color: "var(--mint-bright)" }}>EC2 &amp; AWS IoT Core Sync</h3>
+            <span
+              className={`status-pill ${bridgeStatus.aws_connected ? "online" : "offline"}`}
+              style={{ fontSize: "0.76rem" }}
+            >
+              {bridgeStatus.aws_connected
+                ? "AWS CONNECTED"
+                : bridgeStatus.mode === "standby"
+                  ? "STANDBY"
+                  : "DISCONNECTED"}
+            </span>
+          </div>
+
           <input className="glass-input" placeholder="EC2 FastAPI URL (https://...)" value={ec2Url} onChange={(e) => setEc2Url(e.target.value)} />
-          <input className="glass-input" placeholder="AWS IoT Core Endpoint" value={awsEndpoint} onChange={(e) => setAwsEndpoint(e.target.value)} />
-          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "0.86rem" }}>
-            <input type="checkbox" checked={syncEnabled} onChange={(e) => setSyncEnabled(e.target.checked)} />
-            Enable Cloud UI Synchronization
-          </label>
-          <div style={{ display: "flex", justifyContent: "flex-end" }}>
-            <button type="submit" className="glass-btn primary">Save Cloud Config</button>
+          <input className="glass-input" placeholder="AWS IoT Core Endpoint (xxxx-ats.iot.<region>.amazonaws.com)" value={awsEndpoint} onChange={(e) => setAwsEndpoint(e.target.value)} />
+
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
+            <input className="glass-input" placeholder="Port (8883)" value={awsPort} onChange={(e) => setAwsPort(e.target.value)} />
+            <input className="glass-input" placeholder="Client ID" value={awsClientId} onChange={(e) => setAwsClientId(e.target.value)} />
+            <input className="glass-input" placeholder="Topic Prefix" value={awsTopicPrefix} onChange={(e) => setAwsTopicPrefix(e.target.value)} />
+          </div>
+
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 14, fontSize: "0.86rem" }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <input type="checkbox" checked={awsEnabled} onChange={(e) => setAwsEnabled(e.target.checked)} />
+              Enable AWS IoT Core Bridge
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <input type="checkbox" checked={syncEnabled} onChange={(e) => setSyncEnabled(e.target.checked)} />
+              Enable Cloud UI Synchronization
+            </label>
+          </div>
+
+          <div style={{ borderTop: "1px solid rgba(255,255,255,0.08)", paddingTop: 10, display: "grid", gap: 8 }}>
+            <div style={{ fontSize: "0.84rem", color: "var(--mint-bright)", fontWeight: 600 }}>
+              AWS IoT Core Certificates &amp; Keys (stored in aws_secrets/)
+            </div>
+
+            <label style={{ display: "grid", gap: 4, fontSize: "0.8rem" }}>
+              <span>Amazon Root CA (AmazonRootCA1.pem) — {certsStatus.root_ca ? "Uploaded" : "Missing"}</span>
+              <input type="file" accept=".pem,.crt" className="glass-input" onChange={(e) => setRootCaFile(e.target.files?.[0] || null)} />
+            </label>
+
+            <label style={{ display: "grid", gap: 4, fontSize: "0.8rem" }}>
+              <span>Device Certificate (device_certificate.pem.crt) — {certsStatus.device_cert ? "Uploaded" : "Missing"}</span>
+              <input type="file" accept=".crt,.pem" className="glass-input" onChange={(e) => setDeviceCertFile(e.target.files?.[0] || null)} />
+            </label>
+
+            <label style={{ display: "grid", gap: 4, fontSize: "0.8rem" }}>
+              <span>Private Key (private.pem.key) — {certsStatus.private_key ? "Uploaded" : "Missing"}</span>
+              <input type="file" accept=".key,.pem" className="glass-input" onChange={(e) => setPrivateKeyFile(e.target.files?.[0] || null)} />
+            </label>
+
+            <label style={{ display: "grid", gap: 4, fontSize: "0.8rem" }}>
+              <span>Public Key (public.pem.key, optional) — {certsStatus.public_key ? "Uploaded" : "Not set"}</span>
+              <input type="file" accept=".key,.pem" className="glass-input" onChange={(e) => setPublicKeyFile(e.target.files?.[0] || null)} />
+            </label>
+          </div>
+
+          <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", flexWrap: "wrap" }}>
+            <button type="button" className="glass-btn" disabled={uploadingCerts} onClick={uploadCerts}>
+              {uploadingCerts ? "Uploading..." : "Upload Certificates & Keys"}
+            </button>
+            <button type="submit" className="glass-btn primary">Save Cloud &amp; AWS Config</button>
           </div>
         </form>
       </div>
