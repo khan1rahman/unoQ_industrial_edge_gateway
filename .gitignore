@@ -1,6 +1,7 @@
 # Personal terminal records
 terminal/
 esp32_devices/
+project_report/
 
 # Environment variables and secrets
 .env
