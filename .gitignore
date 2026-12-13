@@ -1,5 +1,6 @@
 # Personal terminal records
 terminal/
+esp32_devices/
 
 # Environment variables and secrets
 .env

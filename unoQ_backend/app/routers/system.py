@@ -275,9 +275,9 @@ async def get_esp32_provisioning(request: Request) -> dict:
                 "target": "device02/include/credentials.h",
             },
             {
-                "label": "Firmware Samples (Sensor, 4-CH Relay, Modbus Slave)",
-                "path": f"{repo_root}/esp32_devices/esp32_mqtt_device/",
-                "target": "device01 / device02 / device03",
+                "label": "Firmware Samples Branch (Sensor, 4-CH Relay, Modbus Slave)",
+                "path": "git clone -b esp32-firmware --single-branch https://github.com/khan1rahman/unoQ_industrial_edge_gateway.git",
+                "target": "esp32_devices/esp32_mqtt_device/{device01,device02,device03}",
             },
         ],
     }
