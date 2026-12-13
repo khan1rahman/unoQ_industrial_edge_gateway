@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { SidebarLayout } from "@/components/SidebarLayout";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, getApiBase } from "@/lib/api";
 import { useGatewayData } from "@/lib/useGatewayData";
 
 export default function SystemPage() {
@@ -46,6 +46,15 @@ export default function SystemPage() {
   const [cloudMsg, setCloudMsg] = useState("");
   const [cloudError, setCloudError] = useState(false);
 
+  const [esp32Info, setEsp32Info] = useState<{
+    broker_host: string;
+    broker_port: number;
+    tls_server_name: string;
+    ca_cert_available: boolean;
+    files: { label: string; path: string; target: string }[];
+  } | null>(null);
+  const [copiedPath, setCopiedPath] = useState("");
+
   const loadGit = useCallback(async () => {
     try {
       const g = await apiFetch("/api/system/git");
@@ -83,6 +92,7 @@ export default function SystemPage() {
   useEffect(() => {
     loadGit();
     loadCloud(true);
+    apiFetch("/api/system/esp32").then(setEsp32Info).catch(() => {});
     const timer = setInterval(() => loadCloud(false), 5000);
     return () => clearInterval(timer);
   }, [loadGit, loadCloud]);
@@ -320,6 +330,61 @@ export default function SystemPage() {
             </button>
           </div>
         </form>
+
+        <div className="glass-card" style={{ display: "grid", gap: 10 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <h3 style={{ margin: 0, color: "var(--mint-bright)" }}>ESP32 Provisioning &amp; Firmware Paths</h3>
+            {esp32Info?.ca_cert_available && (
+              <a
+                href={`${getApiBase()}/api/system/esp32/ca.crt`}
+                className="glass-btn primary"
+                style={{ textDecoration: "none", fontSize: "0.78rem", padding: "6px 10px" }}
+              >
+                Download ca.crt
+              </a>
+            )}
+          </div>
+          <div style={{ fontSize: "0.82rem", color: "var(--text-muted)" }}>
+            Broker: <code>{esp32Info ? `${esp32Info.broker_host}:${esp32Info.broker_port}` : "192.168.68.129:8883"}</code>{" "}
+            | TLS SNI: <code>{esp32Info?.tls_server_name || "unoq_mosquitto"}</code>
+          </div>
+          <div style={{ display: "grid", gap: 8 }}>
+            {(esp32Info?.files || []).map((f) => (
+              <div
+                key={f.path}
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: 10,
+                  background: "rgba(0,0,0,0.22)",
+                  border: "1px solid rgba(255,255,255,0.08)",
+                  display: "grid",
+                  gap: 4,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontSize: "0.8rem", fontWeight: 600 }}>{f.label}</span>
+                  <button
+                    type="button"
+                    className="glass-btn"
+                    style={{ fontSize: "0.72rem", padding: "3px 8px" }}
+                    onClick={() => {
+                      navigator.clipboard?.writeText(f.path);
+                      setCopiedPath(f.path);
+                    }}
+                  >
+                    {copiedPath === f.path ? "Copied" : "Copy Path"}
+                  </button>
+                </div>
+                <code style={{ fontSize: "0.74rem", wordBreak: "break-all", color: "var(--mint-bright)" }}>
+                  {f.path}
+                </code>
+                <span style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}>
+                  Use in: <code>{f.target}</code>
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
       </div>
     </SidebarLayout>
   );

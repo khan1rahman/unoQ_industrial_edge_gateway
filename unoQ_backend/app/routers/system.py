@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import PlainTextResponse
 import httpx
 from pydantic import BaseModel
 
@@ -245,3 +246,50 @@ async def upload_aws_certs(body: AwsCertsBody) -> dict:
         saved.append(filename)
 
     return {"status": "saved", "saved_files": saved, "certs": _cert_status()}
+
+
+@router.get("/esp32")
+async def get_esp32_provisioning(request: Request) -> dict:
+    repo_root = os.getenv("UNOQ_REPO_HOST_DIR", "/home/arduino/unoq_edge_gateway").rstrip("/")
+    ca_path = Path(os.getenv("MOSQUITTO_CA_CERT_PATH", "/etc/unoq_mosquitto_certs/ca.crt"))
+    host = request.url.hostname or os.getenv("UNOQ_LAN_IP", "192.168.68.129")
+    return {
+        "broker_host": host,
+        "broker_port": 8883,
+        "tls_server_name": "unoq_mosquitto",
+        "ca_cert_available": ca_path.is_file(),
+        "files": [
+            {
+                "label": "Mosquitto Public CA Certificate (embed in certs.h)",
+                "path": f"{repo_root}/unoQ_docker/mosquitto/unoq_mosquitto_certs/ca.crt",
+                "target": "include/certs.h (MQTT_ROOT_CA)",
+            },
+            {
+                "label": "Sensor Device Onboarding Token & Password",
+                "path": f"{repo_root}/secrets/esp32_onboarding.env",
+                "target": "device01/include/credentials.h",
+            },
+            {
+                "label": "4-CH Relay Onboarding Token & Password",
+                "path": f"{repo_root}/secrets/esp32_relay_onboarding.env",
+                "target": "device02/include/credentials.h",
+            },
+            {
+                "label": "Firmware Samples (Sensor, 4-CH Relay, Modbus Slave)",
+                "path": f"{repo_root}/esp32_devices/esp32_mqtt_device/",
+                "target": "device01 / device02 / device03",
+            },
+        ],
+    }
+
+
+@router.get("/esp32/ca.crt")
+async def download_esp32_ca_cert() -> PlainTextResponse:
+    ca_path = Path(os.getenv("MOSQUITTO_CA_CERT_PATH", "/etc/unoq_mosquitto_certs/ca.crt"))
+    if not ca_path.is_file():
+        raise HTTPException(status_code=404, detail="Mosquitto ca.crt not found on UNO Q")
+    return PlainTextResponse(
+        content=ca_path.read_text(encoding="utf-8", errors="ignore"),
+        media_type="application/x-pem-file",
+        headers={"Content-Disposition": 'attachment; filename="ca.crt"'},
+    )
